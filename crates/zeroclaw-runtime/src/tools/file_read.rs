@@ -250,11 +250,14 @@ impl FileReadTool {
                     .collect::<Vec<_>>()
                     .join("\n");
 
+                // The version is of the whole file, even for a partial read:
+                // file_write and file_edit take it as expected_version.
+                let version = zeroclaw_tools::file_version::content_version(contents.as_bytes());
                 let partial = start > 0 || end < total;
                 let summary = if partial {
-                    format!("\n[Lines {}-{} of {total}]", start + 1, end)
+                    format!("\n[Lines {}-{} of {total}; version {version}]", start + 1, end)
                 } else {
-                    format!("\n[{total} lines total]")
+                    format!("\n[{total} lines total; version {version}]")
                 };
 
                 Ok(ToolResult {
@@ -461,7 +464,7 @@ mod tests {
         let result = tool.execute(json!({"path": "test.txt"})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("1: hello world"));
-        assert!(result.output.contains("[1 lines total]"));
+        assert!(result.output.contains("[1 lines total; version "));
         assert!(result.error.is_none());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -878,7 +881,7 @@ mod tests {
         assert!(result.output.contains("3: ccc"));
         assert!(!result.output.contains("1: aaa"));
         assert!(!result.output.contains("4: ddd"));
-        assert!(result.output.contains("[Lines 2-3 of 5]"));
+        assert!(result.output.contains("[Lines 2-3 of 5; version "));
 
         // Read from offset 4 to end
         let result = tool
@@ -888,7 +891,7 @@ mod tests {
         assert!(result.success);
         assert!(result.output.contains("4: ddd"));
         assert!(result.output.contains("5: eee"));
-        assert!(result.output.contains("[Lines 4-5 of 5]"));
+        assert!(result.output.contains("[Lines 4-5 of 5; version "));
 
         // Limit only (first 2 lines)
         let result = tool
@@ -899,14 +902,14 @@ mod tests {
         assert!(result.output.contains("1: aaa"));
         assert!(result.output.contains("2: bbb"));
         assert!(!result.output.contains("3: ccc"));
-        assert!(result.output.contains("[Lines 1-2 of 5]"));
+        assert!(result.output.contains("[Lines 1-2 of 5; version "));
 
         // Full read (no offset/limit) shows all lines
         let result = tool.execute(json!({"path": "lines.txt"})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("1: aaa"));
         assert!(result.output.contains("5: eee"));
-        assert!(result.output.contains("[5 lines total]"));
+        assert!(result.output.contains("[5 lines total; version "));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

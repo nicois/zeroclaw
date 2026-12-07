@@ -1,5 +1,8 @@
+use crate::file_version::{content_version, lock_busy_message, lock_for_write, version_conflict};
+use crate::helpers::filesystem_boundary::{open_absolute_dir_nofollow, write_file_atomic};
 use async_trait::async_trait;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::SecurityPolicy;
@@ -53,6 +56,10 @@ impl Tool for FileEditTool {
                 "new_string": {
                     "type": "string",
                     "description": "The replacement text (empty string to delete the matched text)"
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "The version file_read reported for this file. If given, the edit is refused when the file has changed since."
                 }
             },
             "required": ["path", "old_string", "new_string"]
@@ -113,6 +120,12 @@ impl FileEditTool {
                 );
                 anyhow::Error::msg("Missing 'new_string' parameter")
             })?;
+
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned);
 
         if old_string.is_empty() {
             return Ok(ToolResult {
@@ -204,56 +217,79 @@ impl FileEditTool {
             });
         }
 
-        // ── 9. Read → match → replace → write ─────────────────────
-        let content = match tokio::fs::read_to_string(&resolved_target).await {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Failed to read file: {e}")),
-                });
+        // ── 9. Lock → read → match → replace → write ──────────────
+        // Under the file's write lock, so no other writer changes it between
+        // the read and the write, and written by rename, so a reader never
+        // sees it half-written.
+        let display_path = path.to_owned();
+        let file_name = file_name.to_os_string();
+        let old_string = old_string.to_owned();
+        let new_string = new_string.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let fail = |error: String| ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            };
+            let dir = match open_absolute_dir_nofollow(&resolved_parent) {
+                Ok(dir) => dir,
+                Err(e) => return Ok(fail(format!("Failed to open the file's directory: {e}"))),
+            };
+            let name = Path::new(file_name.as_os_str());
+            // Only an existing regular file can be edited; anything else
+            // fails here without taking the lock (and creating its file).
+            match dir.symlink_metadata(name) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Ok(fail(format!("Failed to read file: {display_path} is not a regular file"))),
+                Err(e) => return Ok(fail(format!("Failed to read file: {e}"))),
             }
-        };
+            let _lock = match lock_for_write(&dir) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(fail(lock_busy_message(&display_path)));
+                }
+                Err(e) => return Ok(fail(format!("Failed to lock file for writing: {e}"))),
+            };
+            if let Some(expected) = &expected_version {
+                match version_conflict(&dir, name, &display_path, expected) {
+                    Ok(None) => {}
+                    Ok(Some(conflict)) => return Ok(fail(conflict)),
+                    Err(e) => return Ok(fail(format!("Failed to read file: {e}"))),
+                }
+            }
 
-        let match_count = content.matches(old_string).count();
+            let content = match dir.read_to_string(name) {
+                Ok(c) => c,
+                Err(e) => return Ok(fail(format!("Failed to read file: {e}"))),
+            };
 
-        if match_count == 0 {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(no_match_diagnostic(&content, old_string)),
-            });
-        }
-
-        if match_count > 1 {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
+            let match_count = content.matches(old_string.as_str()).count();
+            if match_count == 0 {
+                return Ok(fail(no_match_diagnostic(&content, &old_string)));
+            }
+            if match_count > 1 {
+                return Ok(fail(format!(
                     "old_string matches {match_count} times; must match exactly once"
-                )),
-            });
-        }
+                )));
+            }
 
-        let new_content = content.replacen(old_string, new_string, 1);
+            let new_content = content.replacen(old_string.as_str(), &new_string, 1);
 
-        match tokio::fs::write(&resolved_target, &new_content).await {
-            Ok(()) => Ok(ToolResult {
-                success: true,
-                output: format!(
-                    "Edited {path}: replaced 1 occurrence ({} bytes)",
-                    new_content.len()
-                )
-                .into(),
-                error: None,
-            }),
-            Err(e) => Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to write file: {e}")),
-            }),
-        }
+            match write_file_atomic(&dir, name, new_content.as_bytes()) {
+                Ok(()) => Ok(ToolResult {
+                    success: true,
+                    output: format!(
+                        "Edited {display_path}: replaced 1 occurrence ({} bytes, version {})",
+                        new_content.len(),
+                        content_version(new_content.as_bytes())
+                    )
+                    .into(),
+                    error: None,
+                }),
+                Err(e) => Ok(fail(format!("Failed to write file: {e}"))),
+            }
+        })
+        .await?
     }
 }
 
@@ -978,5 +1014,101 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn file_edit_refuses_a_stale_version() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("m.md"), "a: 1\nb: 2\n").unwrap();
+        let seen = crate::file_version::content_version(b"a: 1\nb: 2\n");
+        // someone else changes the file after it was read
+        std::fs::write(root.path().join("m.md"), "a: 1\nb: 3\n").unwrap();
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "old_string": "a: 1", "new_string": "a: 9",
+                            "expected_version": seen}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("has changed since"));
+        assert_eq!(std::fs::read_to_string(root.path().join("m.md")).unwrap(), "a: 1\nb: 3\n");
+    }
+
+    #[tokio::test]
+    async fn file_edit_accepts_the_current_version_and_reports_the_new_one() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("m.md"), "a: 1\n").unwrap();
+        let seen = crate::file_version::content_version(b"a: 1\n");
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "old_string": "a: 1", "new_string": "a: 2",
+                            "expected_version": seen}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let new_version = crate::file_version::content_version(b"a: 2\n");
+        assert!(result.output.to_string().contains(&new_version));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_edit_replaces_the_file_rather_than_rewriting_it() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("m.md");
+        std::fs::write(&path, "a: 1\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "old_string": "a: 1", "new_string": "a: 2"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        // a new inode: a reader holding the old file never saw it half-written
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+    }
+
+    #[tokio::test]
+    async fn file_edit_waits_for_another_writer_and_keeps_its_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("m.md");
+        std::fs::write(&path, "mine: old\ntheirs: old\n").unwrap();
+
+        // Another process takes the directory's lock to change the file...
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(root.path().join(crate::file_version::DIR_LOCK))
+            .unwrap();
+        lock.lock().unwrap();
+        let edit = tokio::spawn({
+            let tool = test_tool(root.path().to_path_buf());
+            async move {
+                tool.execute(json!({"path": "m.md", "old_string": "mine: old",
+                                    "new_string": "mine: new"}))
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!edit.is_finished(), "the edit must wait for the lock");
+        let tmp = root.path().join("m.md.tmp");
+        std::fs::write(&tmp, "mine: old\ntheirs: new\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        lock.unlock().unwrap();
+
+        // ...and the edit, applied after, keeps it.
+        let result = edit.await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine: new\ntheirs: new\n");
+    }
+
+    #[tokio::test]
+    async fn file_edit_of_a_missing_file_leaves_no_lock_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "nope.md", "old_string": "a", "new_string": "b"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }

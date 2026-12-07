@@ -44,6 +44,7 @@ pub mod embedded_resource;
 pub mod escalate;
 pub mod file_download;
 pub mod file_edit;
+pub mod file_version;
 pub mod file_upload;
 pub mod file_upload_bundle;
 pub mod file_write;

@@ -797,16 +797,20 @@ fn inject_workspace_file(
             if text.is_empty() && truncation.is_none() {
                 return;
             }
+            // The version file_write and file_edit take as expected_version,
+            // so the agent can rewrite this file without first reading it.
+            let version = zeroclaw_tools::file_version::content_version(content.as_bytes());
             if let Some(truncation) = truncation {
                 prompt.push_str(text);
                 let _ = writeln!(
                     prompt,
                     "\n\n[... {filename} truncated at {max_chars} chars — use `read {filename}` for full file]\n"
                 );
+                let _ = writeln!(prompt, "[{filename}: version {version}]\n");
                 let _ = note_bootstrap_truncation(&path, filename, truncation, max_chars);
             } else {
                 prompt.push_str(text);
-                prompt.push_str("\n\n");
+                let _ = write!(prompt, "\n\n[{filename}: version {version}]\n\n");
                 // The file fits the cap now: forget the last over-cap size
                 // so a later return to it warns again.
                 clear_bootstrap_truncation(&path, max_chars);

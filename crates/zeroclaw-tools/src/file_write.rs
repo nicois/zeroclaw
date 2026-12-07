@@ -1,3 +1,4 @@
+use crate::file_version::{content_version, lock_busy_message, lock_for_write, version_conflict};
 use crate::helpers::filesystem_boundary::{
     FilesystemBoundaryError, create_dir_path_nofollow, open_absolute_dir_nofollow,
     write_file_atomic,
@@ -64,6 +65,10 @@ impl Tool for FileWriteTool {
                     "type": "string",
                     "enum": ["utf8", "base64"],
                     "description": "How to interpret 'content' before writing (default: 'utf8'). Use 'base64' for binary files."
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "The version file_read reported for this file. If given, the write is refused when the file has changed since, so a change someone else made is not overwritten."
                 }
             },
             "required": ["path", "content"]
@@ -100,6 +105,11 @@ impl Tool for FileWriteTool {
             .get("encoding")
             .and_then(|v| v.as_str())
             .unwrap_or("utf8");
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned);
 
         if !self.security.can_act() {
             return Ok(ToolResult {
@@ -297,7 +307,7 @@ impl Tool for FileWriteTool {
 
             // The returned parent handle is the bound authority. Re-resolving
             // the ambient pathname here would reintroduce a post-mutation race.
-            match parent_dir.symlink_metadata(&file_name) {
+            let regular_or_new = match parent_dir.symlink_metadata(&file_name) {
                 Ok(meta) if meta.is_symlink() => {
                     return Ok(ToolResult {
                         success: false,
@@ -309,9 +319,34 @@ impl Tool for FileWriteTool {
                         )),
                     });
                 }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) => meta.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(error) => return Err(error.into()),
+            };
+
+            // Writers in this directory take turns, so a version check and
+            // its write are one step. Not for a target that is no regular
+            // file: the write below refuses it without leaving anything.
+            let _lock = match regular_or_new.then(|| lock_for_write(&parent_dir)).transpose() {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(lock_busy_message(&display_path)),
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(expected) = &expected_version
+                && let Some(conflict) =
+                    version_conflict(&parent_dir, Path::new(&file_name), &display_path, expected)?
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(conflict),
+                });
             }
 
             if let Err(error) = write_file_atomic(&parent_dir, Path::new(&file_name), &bytes) {
@@ -326,7 +361,12 @@ impl Tool for FileWriteTool {
             }
             Ok(ToolResult {
                 success: true,
-                output: format!("Written {} bytes to {display_path}", bytes.len()).into(),
+                output: format!(
+                    "Written {} bytes to {display_path} (version {})",
+                    bytes.len(),
+                    content_version(&bytes)
+                )
+                .into(),
                 error: None,
             })
         })
@@ -1182,5 +1222,46 @@ mod tests {
         assert!(!outside_file.exists());
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn file_write_refuses_a_stale_version_and_keeps_the_newer_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("m.md"), "v1").unwrap();
+        let seen = crate::file_version::content_version(b"v1");
+        std::fs::write(root.path().join("m.md"), "v2 by someone else").unwrap();
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "content": "v1 rewritten", "expected_version": seen}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("has changed since"));
+        assert_eq!(std::fs::read_to_string(root.path().join("m.md")).unwrap(), "v2 by someone else");
+    }
+
+    #[tokio::test]
+    async fn file_write_with_the_current_version_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("m.md"), "v1").unwrap();
+        let seen = crate::file_version::content_version(b"v1");
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "content": "v2", "expected_version": seen}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.to_string().contains(&crate::file_version::content_version(b"v2")));
+        assert_eq!(std::fs::read_to_string(root.path().join("m.md")).unwrap(), "v2");
+    }
+
+    #[tokio::test]
+    async fn file_write_without_a_version_still_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("m.md"), "v1").unwrap();
+        let result = test_tool(root.path().to_path_buf())
+            .execute(json!({"path": "m.md", "content": "v2"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(std::fs::read_to_string(root.path().join("m.md")).unwrap(), "v2");
     }
 }
