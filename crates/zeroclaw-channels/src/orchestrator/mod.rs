@@ -678,6 +678,114 @@ struct ChannelCostTrackingState {
     agent_alias: Arc<String>,
 }
 
+/// Everything an agent's channel system prompt is built from, owned, so it can
+/// be built again while the daemon runs. Only the workspace's bootstrap files
+/// (AGENTS.md, MEMORY.md, ...) change without a restart; the rest is fixed at
+/// startup, and `suffix` holds the sections built from it alone.
+struct ChannelPromptBuilder {
+    workspace: PathBuf,
+    model: String,
+    tool_descs: Vec<(String, String)>,
+    effective_tool_names: HashSet<String>,
+    callable_protocol_exposed: bool,
+    skills: Vec<zeroclaw_runtime::skills::Skill>,
+    identity: zeroclaw_config::schema::IdentityConfig,
+    bootstrap_max_chars: Option<usize>,
+    risk_profile: zeroclaw_config::schema::RiskProfileConfig,
+    native_tools: bool,
+    skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
+    compact_context: bool,
+    max_system_prompt_chars: usize,
+    show_tool_calls: bool,
+    shell_profile: Option<zeroclaw_api::runtime_traits::ShellProfile>,
+    suffix: String,
+}
+
+impl ChannelPromptBuilder {
+    fn build(&self) -> String {
+        let tool_descs: Vec<(&str, &str)> = self
+            .tool_descs
+            .iter()
+            .map(|(name, desc)| (name.as_str(), desc.as_str()))
+            .collect();
+        let mut prompt = build_system_prompt_with_mode_and_effective_tools(
+            &self.workspace,
+            &self.model,
+            &tool_descs,
+            |name| self.callable_protocol_exposed && self.effective_tool_names.contains(name),
+            &self.skills,
+            Some(&self.identity),
+            self.bootstrap_max_chars,
+            Some(&self.risk_profile),
+            self.native_tools,
+            self.skills_prompt_mode.clone(),
+            self.compact_context,
+            self.max_system_prompt_chars,
+            true,
+            self.show_tool_calls,
+            self.shell_profile.as_ref(),
+        );
+        prompt.push_str(&self.suffix);
+        prompt
+    }
+}
+
+/// An agent's channel system prompt, kept current with its workspace files.
+///
+/// The bootstrap files are edited while the daemon runs: by the agent itself,
+/// and by whatever else maintains its memory. Before each turn this checks
+/// their [`zeroclaw_runtime::agent::system_prompt::BootstrapFingerprint`] (a
+/// `stat` per file) and rebuilds the prompt if any changed, so an edit reaches
+/// the next turn without a restart. An unchanged prompt is reused byte for
+/// byte, which keeps provider-side prompt caches warm.
+struct ChannelSystemPrompt {
+    builder: Option<ChannelPromptBuilder>,
+    current: Mutex<(
+        Option<zeroclaw_runtime::agent::system_prompt::BootstrapFingerprint>,
+        Arc<String>,
+    )>,
+}
+
+impl ChannelSystemPrompt {
+    fn new(builder: ChannelPromptBuilder) -> Arc<Self> {
+        // Fingerprint first: an edit made while building is seen next turn.
+        let fingerprint =
+            zeroclaw_runtime::agent::system_prompt::bootstrap_fingerprint(&builder.workspace);
+        let prompt = Arc::new(builder.build());
+        Arc::new(Self {
+            builder: Some(builder),
+            current: Mutex::new((Some(fingerprint), prompt)),
+        })
+    }
+
+    /// A prompt that never changes.
+    fn fixed(prompt: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            builder: None,
+            current: Mutex::new((None, Arc::new(prompt.into()))),
+        })
+    }
+
+    /// The prompt as of now, rebuilt first if a bootstrap file has changed.
+    fn current(&self) -> Arc<String> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(builder) = &self.builder {
+            let fingerprint =
+                zeroclaw_runtime::agent::system_prompt::bootstrap_fingerprint(&builder.workspace);
+            if current.0.as_ref() != Some(&fingerprint) {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"workspace": builder.workspace.display().to_string()})),
+                    "workspace bootstrap files changed; rebuilding the channel system prompt"
+                );
+                *current = (Some(fingerprint), Arc::new(builder.build()));
+            }
+        }
+        Arc::clone(&current.1)
+    }
+}
+
 #[derive(Clone)]
 struct ChannelRuntimeContext {
     channels_by_name: Arc<HashMap<String, Arc<dyn Channel>>>,
@@ -697,7 +805,7 @@ struct ChannelRuntimeContext {
     memory_strategy: Arc<dyn MemoryStrategy>,
     tools_registry: Arc<zeroclaw_runtime::tools::scoped::ScopedToolRegistry>,
     observer: Arc<dyn Observer>,
-    system_prompt: Arc<String>,
+    system_prompt: Arc<ChannelSystemPrompt>,
     model: Arc<String>,
     temperature: Option<f64>,
     auto_save_memory: bool,
@@ -9768,10 +9876,12 @@ async fn process_channel_message_body(
             ctx.activated_tools.as_ref(),
         )
         .unwrap_or(false);
+    // One snapshot per turn: rebuilt first if a workspace file has changed.
+    let agent_system_prompt = ctx.system_prompt.current();
     let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
         per_turn_native_tool_specs_present,
         ctx.agent_cfg.resolved.strict_tool_parsing,
-        ctx.system_prompt.as_str(),
+        agent_system_prompt.as_str(),
     );
     let route_differs_from_startup = route.model_provider.as_str()
         != ctx.model_provider_ref.as_str()
@@ -9791,7 +9901,7 @@ async fn process_channel_message_body(
         .and_then(|context| context.purpose);
     let base_system_prompt = system_prompt_for_channel_turn(
         ctx.as_ref(),
-        ctx.system_prompt.as_str(),
+        agent_system_prompt.as_str(),
         !had_prior_history || route_differs_from_startup,
         callable_protocol_exposed,
         per_turn_excluded_tools,
@@ -17375,37 +17485,43 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             &pinned_section,
         );
         let callable_protocol_exposed = native_tools || expose_text_tool_protocol;
-        let mut system_prompt = build_system_prompt_with_mode_and_effective_tools(
-            &workspace,
-            &model,
-            &tool_descs,
-            |name| callable_protocol_exposed && effective_tool_names.contains(name),
-            &skills,
-            Some(&agent.identity),
-            bootstrap_max_chars,
-            Some(&risk_profile),
-            native_tools,
-            config.effective_skills_prompt_mode(agent_alias),
-            agent.resolved.compact_context,
-            agent.resolved.max_system_prompt_chars,
-            true,
-            config.channels.show_tool_calls,
-            runtime.shell_profile().as_ref(),
-        );
+        // Sections that follow the bootstrap-dependent body, built once.
+        let mut suffix = String::new();
         if expose_text_tool_protocol {
-            system_prompt.push_str(&build_tool_instructions_for_names(
+            suffix.push_str(&build_tool_instructions_for_names(
                 tools_registry.as_ref(),
                 &effective_tool_names,
             ));
         }
         if !deferred_section.is_empty() {
-            system_prompt.push('\n');
-            system_prompt.push_str(&deferred_section);
+            suffix.push('\n');
+            suffix.push_str(&deferred_section);
         }
         if agent.resolved.tool_receipts.enabled && agent.resolved.tool_receipts.inject_system_prompt
         {
-            system_prompt.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
+            suffix.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
         }
+        let system_prompt = ChannelSystemPrompt::new(ChannelPromptBuilder {
+            workspace: workspace.clone(),
+            model: model.clone(),
+            tool_descs: tool_descs
+                .iter()
+                .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
+                .collect(),
+            effective_tool_names: effective_tool_names.iter().map(|n| (*n).to_string()).collect(),
+            callable_protocol_exposed,
+            skills: skills.clone(),
+            identity: agent.identity.clone(),
+            bootstrap_max_chars,
+            risk_profile: risk_profile.clone(),
+            native_tools,
+            skills_prompt_mode: config.effective_skills_prompt_mode(agent_alias),
+            compact_context: agent.resolved.compact_context,
+            max_system_prompt_chars: agent.resolved.max_system_prompt_chars,
+            show_tool_calls: config.channels.show_tool_calls,
+            shell_profile: runtime.shell_profile(),
+            suffix,
+        });
 
         if channels_by_name_shared.is_none() {
             if !skills.is_empty() {
@@ -17624,7 +17740,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             memory_strategy,
             tools_registry: Arc::clone(&tools_registry),
             observer: Arc::clone(&observer),
-            system_prompt: Arc::new(system_prompt),
+            system_prompt,
             model: Arc::new(model.clone()),
             temperature,
             auto_save_memory: config.memory.auto_save,
@@ -18316,7 +18432,7 @@ fn concurrent_persist_lock_serialization() {
             zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
         ),
         observer: Arc::new(NoopObserver),
-        system_prompt: Arc::new(String::new()),
+        system_prompt: ChannelSystemPrompt::fixed(String::new()),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -18499,7 +18615,7 @@ fn test_channel_ctx_with_backend(
             zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
-        system_prompt: Arc::new(String::new()),
+        system_prompt: ChannelSystemPrompt::fixed(String::new()),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -18623,7 +18739,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
             zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
-        system_prompt: Arc::new(String::new()),
+        system_prompt: ChannelSystemPrompt::fixed(String::new()),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -22853,7 +22969,7 @@ temperature = 0.3
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new(String::new()),
+            system_prompt: ChannelSystemPrompt::fixed(String::new()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -23830,7 +23946,7 @@ temperature = 0.3
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("system".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("system".to_string()),
             model: Arc::new(model.to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -24319,7 +24435,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("system".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("system".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -24426,7 +24542,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("system".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("system".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -24555,7 +24671,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("system".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("system".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -24686,7 +24802,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("system".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("system".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -26722,7 +26838,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools),
             ),
             observer,
-            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("You are a helpful assistant.".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -26829,7 +26945,7 @@ api_key = "anthropic-key"
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer,
-            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("You are a helpful assistant.".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -30085,7 +30201,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             tools_registry,
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -30267,7 +30383,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -30447,7 +30563,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -30656,7 +30772,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -30845,7 +30961,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -31046,7 +31162,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -31621,7 +31737,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -31773,7 +31889,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -31901,7 +32017,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32209,7 +32325,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32346,7 +32462,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32505,7 +32621,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32647,7 +32763,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32774,7 +32890,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32919,7 +33035,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -33086,7 +33202,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -33293,7 +33409,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: observer.clone(),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -33814,7 +33930,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -33936,7 +34052,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -34068,7 +34184,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -35558,7 +35674,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -35768,7 +35884,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -35939,7 +36055,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -36103,7 +36219,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -36274,7 +36390,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -36493,7 +36609,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -36726,7 +36842,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -36872,7 +36988,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37555,7 +37671,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37695,7 +37811,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37838,7 +37954,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37973,7 +38089,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38108,7 +38224,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38530,7 +38646,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40064,7 +40180,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46765,7 +46881,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46956,7 +47072,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 ]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new(initial_system_prompt),
+            system_prompt: ChannelSystemPrompt::fixed(initial_system_prompt),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -47073,7 +47189,7 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(
             refreshed_skills_system_prompt(
                 runtime_ctx.as_ref(),
-                runtime_ctx.system_prompt.as_str(),
+                runtime_ctx.system_prompt.current().as_str(),
                 false,
                 &[],
             )
@@ -47083,7 +47199,7 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(
             refreshed_skills_system_prompt(
                 runtime_ctx.as_ref(),
-                runtime_ctx.system_prompt.as_str(),
+                runtime_ctx.system_prompt.current().as_str(),
                 false,
                 &[],
             )
@@ -47093,7 +47209,7 @@ BTC is currently around $65,000 based on latest tool output."#
 
         let cached_compact_prompt = refreshed_skills_system_prompt(
             runtime_ctx.as_ref(),
-            runtime_ctx.system_prompt.as_str(),
+            runtime_ctx.system_prompt.current().as_str(),
             true,
             &[],
         );
@@ -47529,7 +47645,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new()),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new(system_prompt),
+            system_prompt: ChannelSystemPrompt::fixed(system_prompt),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48027,7 +48143,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48207,7 +48323,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -52252,7 +52368,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("You are a helpful assistant.".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -52389,7 +52505,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("You are a helpful assistant.".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -52566,7 +52682,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("You are a helpful assistant.".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -52885,7 +53001,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -53050,7 +53166,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -53207,7 +53323,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -53384,7 +53500,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -54564,7 +54680,7 @@ This is an example JSON object for profile settings."#;
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: ChannelSystemPrompt::fixed("test-system-prompt".to_string()),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58813,5 +58929,97 @@ mod channel_purpose_tests {
     #[test]
     fn prompt_without_a_section_reports_none() {
         assert_eq!(rendered_channel_purpose("BASE PROMPT"), None);
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_refresh_tests {
+    use super::*;
+
+    fn builder(workspace: &Path) -> ChannelPromptBuilder {
+        ChannelPromptBuilder {
+            workspace: workspace.to_path_buf(),
+            model: "test-model".into(),
+            tool_descs: Vec::new(),
+            effective_tool_names: HashSet::new(),
+            callable_protocol_exposed: false,
+            skills: Vec::new(),
+            identity: zeroclaw_config::schema::IdentityConfig::default(),
+            bootstrap_max_chars: None,
+            risk_profile: zeroclaw_config::schema::RiskProfileConfig::default(),
+            native_tools: false,
+            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::default(),
+            compact_context: false,
+            max_system_prompt_chars: 0,
+            show_tool_calls: false,
+            shell_profile: None,
+            suffix: "\nSUFFIX".into(),
+        }
+    }
+
+    /// Replace a file the way a careful external writer does: write a
+    /// sibling, then rename it over the original.
+    fn replace(path: &Path, text: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[test]
+    fn edited_memory_reaches_the_next_prompt() {
+        let ws = tempfile::tempdir().unwrap();
+        let memory = ws.path().join("MEMORY.md");
+        std::fs::write(&memory, "remember: first\n").unwrap();
+        let prompt = ChannelSystemPrompt::new(builder(ws.path()));
+        let first = prompt.current();
+        assert!(first.contains("remember: first"));
+        assert!(first.ends_with("\nSUFFIX"));
+
+        replace(&memory, "remember: second\n");
+        let second = prompt.current();
+        assert!(second.contains("remember: second"));
+        assert!(!second.contains("remember: first"));
+        assert!(second.ends_with("\nSUFFIX"));
+    }
+
+    #[test]
+    fn same_size_rewrite_in_place_is_noticed() {
+        let ws = tempfile::tempdir().unwrap();
+        let agents = ws.path().join("AGENTS.md");
+        std::fs::write(&agents, "rule: AAAA\n").unwrap();
+        let prompt = ChannelSystemPrompt::new(builder(ws.path()));
+        assert!(prompt.current().contains("rule: AAAA"));
+        // Same length; a later mtime (filesystems with coarse timestamps are
+        // why the fingerprint also carries the inode for renames).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&agents, "rule: BBBB\n").unwrap();
+        assert!(prompt.current().contains("rule: BBBB"));
+    }
+
+    #[test]
+    fn created_and_deleted_files_are_noticed() {
+        let ws = tempfile::tempdir().unwrap();
+        let prompt = ChannelSystemPrompt::new(builder(ws.path()));
+        assert!(!prompt.current().contains("soul text"));
+        std::fs::write(ws.path().join("SOUL.md"), "soul text\n").unwrap();
+        assert!(prompt.current().contains("soul text"));
+        std::fs::remove_file(ws.path().join("SOUL.md")).unwrap();
+        assert!(!prompt.current().contains("soul text"));
+    }
+
+    #[test]
+    fn unchanged_files_reuse_the_same_prompt() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("MEMORY.md"), "stable\n").unwrap();
+        let prompt = ChannelSystemPrompt::new(builder(ws.path()));
+        let a = prompt.current();
+        let b = prompt.current();
+        assert!(Arc::ptr_eq(&a, &b), "no rebuild without a change");
+    }
+
+    #[test]
+    fn fixed_prompt_never_changes() {
+        let prompt = ChannelSystemPrompt::fixed("fixed");
+        assert_eq!(prompt.current().as_str(), "fixed");
     }
 }

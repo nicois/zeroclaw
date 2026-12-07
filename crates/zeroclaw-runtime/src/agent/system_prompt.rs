@@ -25,6 +25,39 @@ pub const BOOTSTRAP_FILES: &[&str] =
 /// present, `MEMORY.md` only when memory is injected. `doctor` scans both
 /// lists.
 pub const CONDITIONAL_BOOTSTRAP_FILES: &[&str] = &["BOOTSTRAP.md", "MEMORY.md"];
+
+/// What the workspace's bootstrap files look like on disk: for each file in
+/// [`BOOTSTRAP_FILES`] and [`CONDITIONAL_BOOTSTRAP_FILES`], its inode, size
+/// and modification time, or nothing when it is missing.
+///
+/// A prompt built from these files is stale once the fingerprint changes.
+/// Taking one costs a `stat` per file, so a long-lived prompt can be checked
+/// before every turn. The inode catches a file replaced by rename (the safe
+/// way to rewrite one) even when its size and timestamp happen to match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapFingerprint(Vec<Option<(u64, u64, u128)>>);
+
+pub fn bootstrap_fingerprint(workspace_dir: &std::path::Path) -> BootstrapFingerprint {
+    BootstrapFingerprint(
+        BOOTSTRAP_FILES
+            .iter()
+            .chain(CONDITIONAL_BOOTSTRAP_FILES)
+            .map(|name| {
+                let meta = std::fs::metadata(workspace_dir.join(name)).ok()?;
+                #[cfg(unix)]
+                let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+                #[cfg(not(unix))]
+                let inode = 0;
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                Some((inode, meta.len(), modified))
+            })
+            .collect(),
+    )
+}
 pub const NO_TOOLS_TASK_FRAMING: &str = "No tools are available for this turn";
 pub const NATIVE_TOOLS_TASK_FRAMING: &str = "Use tools when the request requires action";
 
