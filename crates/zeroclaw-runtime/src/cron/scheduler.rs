@@ -569,11 +569,21 @@ pub async fn run_with_capability(
         skip_missed_jobs_on_startup(&config).await;
     }
 
+    // Each poll's due jobs run in the background, so a long job (an agent
+    // turn on a busy model can take an hour) doesn't hold back jobs that
+    // fall due meanwhile. `max_concurrent` still bounds the jobs running at
+    // once across polls; the in-flight lock keeps a job from starting twice.
+    let job_slots = Arc::new(tokio::sync::Semaphore::new(
+        config.scheduler.max_concurrent.max(1),
+    ));
+    let mut batches = tokio::task::JoinSet::new();
+
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 // Keep scheduler liveness fresh even when there are no due jobs.
                 crate::health::mark_component_ok(SCHEDULER_COMPONENT);
+                while batches.try_join_next().is_some() {}
 
                 let execution_selection = execution_capability.as_ref()
                     .map(AgentExecutionCapability::capture_selection);
@@ -596,14 +606,23 @@ pub async fn run_with_capability(
                 };
 
                 let jobs = claim_due_jobs(config, jobs);
-                process_due_jobs(
-                    config,
-                    jobs,
-                    SCHEDULER_COMPONENT,
-                    &event_tx,
-                    execution_selection,
-                )
-                .await;
+                if jobs.is_empty() {
+                    continue;
+                }
+                let config = config.clone();
+                let event_tx = event_tx.clone();
+                let job_slots = Arc::clone(&job_slots);
+                batches.spawn(async move {
+                    process_due_jobs_limited(
+                        &config,
+                        jobs,
+                        SCHEDULER_COMPONENT,
+                        &event_tx,
+                        execution_selection,
+                        Some(job_slots),
+                    )
+                    .await;
+                });
             }
             _ = cancel.cancelled() => {
                 crate::health::mark_component_ok(SCHEDULER_COMPONENT);
@@ -988,6 +1007,19 @@ async fn process_due_jobs(
     event_tx: &EventBroadcast,
     execution_selection: Option<AgentExecutionSelection>,
 ) {
+    process_due_jobs_limited(config, jobs, component, event_tx, execution_selection, None).await;
+}
+
+/// `job_slots`, when given, is shared with other batches: each job takes a
+/// slot before it runs.
+async fn process_due_jobs_limited(
+    config: &Config,
+    jobs: Vec<CronJob>,
+    component: &str,
+    event_tx: &EventBroadcast,
+    execution_selection: Option<AgentExecutionSelection>,
+    job_slots: Option<Arc<tokio::sync::Semaphore>>,
+) {
     // Refresh scheduler health on every successful poll cycle, including idle cycles.
     crate::health::mark_component_ok(component);
 
@@ -1025,7 +1057,12 @@ async fn process_due_jobs(
         };
         let config = execution_config;
         let component = component.to_owned();
+        let job_slots = job_slots.clone();
         Some(async move {
+            let _slot = match job_slots {
+                Some(slots) => slots.acquire_owned().await.ok(),
+                None => None,
+            };
             let result = Box::pin(execute_and_persist_job(
                 &config,
                 security.as_ref(),
@@ -2336,6 +2373,38 @@ mod tests {
         assert!(!success);
         assert!(output.contains("definitely_missing_file_for_scheduler_test"));
         assert!(output.contains("status=exit status:"));
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_long_job_does_not_hold_back_jobs_due_later() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["sleep".into(), "echo".into()];
+        config.reliability.scheduler_poll_secs = MIN_POLL_SECONDS;
+        let cancel = CancellationToken::new();
+        let scheduler = tokio::spawn(run(config.clone(), None, cancel.clone()));
+        let soon = || Utc::now() + chrono::Duration::seconds(1);
+
+        let long = cron::add_once_at(&config, TEST_AGENT, soon(), "sleep 20", None).unwrap();
+        tokio::time::sleep(Duration::from_secs(7)).await; // one poll: the long job starts
+        assert!(
+            !claim_job(&config, &long.id, Utc::now()).unwrap(),
+            "the long job is in flight"
+        );
+        let short = cron::add_once_at(&config, TEST_AGENT, soon(), "echo ok", None).unwrap();
+        tokio::time::sleep(Duration::from_secs(7)).await; // the next poll
+
+        let short_runs = cron::list_runs(&config, &short.id, 5).unwrap();
+        let long_runs = cron::list_runs(&config, &long.id, 5).unwrap();
+        cancel.cancel();
+        let _ = scheduler.await;
+        assert!(long_runs.is_empty(), "the long job is still running");
+        assert_eq!(short_runs.len(), 1, "the job due later ran meanwhile");
     }
 
     #[tokio::test]
