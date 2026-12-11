@@ -1145,6 +1145,7 @@ channel-runtime-malformed-tool-output = 内部ツール呼び出し形式のエ�
 channel-runtime-progress-received = 受信しました
 channel-runtime-progress-planning = 計画中
 channel-runtime-progress-waiting-on-model = モデルの応答を待っています
+channel-runtime-progress-model-responding = モデルが応答しています
 channel-runtime-progress-running-tool = ツールを実行中
 channel-runtime-progress-compacting-context = コンテキストを圧縮中
 channel-runtime-progress-finalizing-response = 応答を最終処理中

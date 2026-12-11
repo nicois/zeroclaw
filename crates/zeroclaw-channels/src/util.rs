@@ -99,6 +99,7 @@ pub(crate) fn lifecycle_progress_fluent_key(event: ProgressEvent) -> &'static st
         ProgressEvent::Received => "channel-runtime-progress-received",
         ProgressEvent::Planning => "channel-runtime-progress-planning",
         ProgressEvent::WaitingOnModel => "channel-runtime-progress-waiting-on-model",
+        ProgressEvent::ModelResponding => "channel-runtime-progress-model-responding",
         ProgressEvent::RunningTool => "channel-runtime-progress-running-tool",
         ProgressEvent::CompactingContext => "channel-runtime-progress-compacting-context",
         ProgressEvent::FinalizingResponse => "channel-runtime-progress-finalizing-response",

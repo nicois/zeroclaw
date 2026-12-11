@@ -529,6 +529,9 @@ pub enum ProgressEvent {
     Received,
     Planning,
     WaitingOnModel,
+    /// The model has started streaming its response (reasoning, text or a
+    /// tool call) to the request last announced by `WaitingOnModel`.
+    ModelResponding,
     RunningTool,
     CompactingContext,
     FinalizingResponse,
@@ -1050,6 +1053,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Stop any active typing indicator.
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether this channel shows a turn's progress as a reaction on the
+    /// inbound message, replaced by `add_reaction` as the turn moves on:
+    /// received, waiting on the model, the model responding.
+    fn supports_status_reactions(&self) -> bool {
+        false
     }
 
     /// Whether this channel supports progressive message updates via draft edits.

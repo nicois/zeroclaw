@@ -1378,6 +1378,7 @@ cli-agent-error-protocol-guard-withheld = I withheld the tool-protocol-shaped pa
 channel-runtime-progress-received = Received
 channel-runtime-progress-planning = Planning
 channel-runtime-progress-waiting-on-model = Waiting on model
+channel-runtime-progress-model-responding = The model is responding
 channel-runtime-progress-running-tool = Running tool
 channel-runtime-progress-compacting-context = Compacting context
 channel-runtime-progress-finalizing-response = Finalizing response

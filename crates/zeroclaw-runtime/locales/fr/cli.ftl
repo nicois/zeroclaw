@@ -1150,6 +1150,7 @@ channel-runtime-malformed-tool-output = J'ai généré une erreur de format d'ap
 channel-runtime-progress-received = Reçu
 channel-runtime-progress-planning = Planification
 channel-runtime-progress-waiting-on-model = En attente du modèle
+channel-runtime-progress-model-responding = Le modèle répond
 channel-runtime-progress-running-tool = Exécution d’un outil
 channel-runtime-progress-compacting-context = Compactage du contexte
 channel-runtime-progress-finalizing-response = Finalisation de la réponse

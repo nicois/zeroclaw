@@ -1147,6 +1147,7 @@ channel-runtime-malformed-tool-output = Generé un error de formato interno en l
 channel-runtime-progress-received = Recibido
 channel-runtime-progress-planning = Planificando
 channel-runtime-progress-waiting-on-model = Esperando al modelo
+channel-runtime-progress-model-responding = El modelo está respondiendo
 channel-runtime-progress-running-tool = Ejecutando herramienta
 channel-runtime-progress-compacting-context = Compactando contexto
 channel-runtime-progress-finalizing-response = Finalizando respuesta

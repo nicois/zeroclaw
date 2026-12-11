@@ -6572,6 +6572,61 @@ async fn run_draft_updater(
 /// Retain the visible frame for MultiMessage finalization while applying the
 /// channel's outbound policy to both drafts and permanent narration flushes.
 #[allow(clippy::too_many_arguments)]
+/// Reaction for each stage of a turn, on channels that follow it that way.
+const STATUS_REACTION_WAITING_ON_MODEL: &str = "🤔";
+const STATUS_REACTION_MODEL_RESPONDING: &str = "✍";
+/// Least time between two reaction changes on one message.
+const STATUS_REACTION_MIN_GAP: Duration = Duration::from_secs(1);
+
+/// Follow a turn with the reaction on its inbound message: 🤔 once a request
+/// is sent to the model, ✍ once the model's response starts to arrive; each
+/// model call of a tool loop goes through both. Changes closer together than
+/// `STATUS_REACTION_MIN_GAP` are coalesced to the latest. Returns when the
+/// turn drops its sender; the caller then withdraws the reaction.
+async fn run_status_reactions(
+    channel: Arc<dyn Channel>,
+    reply_target: String,
+    message_id: String,
+    mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
+) {
+    use zeroclaw_runtime::agent::loop_::{ProgressEvent, StreamDelta};
+    let mut shown: Option<&'static str> = None;
+    let mut wanted: Option<&'static str> = None;
+    let mut last_set: Option<tokio::time::Instant> = None;
+    loop {
+        let due = (wanted != shown).then(|| {
+            last_set.map_or_else(tokio::time::Instant::now, |t| t + STATUS_REACTION_MIN_GAP)
+        });
+        tokio::select! {
+            event = rx.recv() => match event {
+                None => break,
+                Some(StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel)) => {
+                    wanted = Some(STATUS_REACTION_WAITING_ON_MODEL);
+                }
+                Some(StreamDelta::Lifecycle(ProgressEvent::ModelResponding)) => {
+                    wanted = Some(STATUS_REACTION_MODEL_RESPONDING);
+                }
+                Some(StreamDelta::FlushBarrier(ack)) => StreamDelta::ack_flush_barrier(&ack),
+                Some(_) => {}
+            },
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                if let Some(emoji) = wanted
+                    && let Err(e) = channel.add_reaction(&reply_target, &message_id, emoji).await
+                {
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"emoji": emoji, "error": e.to_string()})),
+                        "Status reaction not set"
+                    );
+                }
+                shown = wanted;
+                last_set = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+}
+
 async fn run_draft_updater_with_leak_detection(
     channel: Arc<dyn Channel>,
     reply_target: String,
@@ -10259,11 +10314,18 @@ async fn process_channel_message_body(
     let use_draft_streaming = target_channel
         .as_ref()
         .is_some_and(|ch| ch.supports_draft_updates());
+    // Without drafts, a channel can still follow the turn with a reaction on
+    // the inbound message: the delta channel then feeds only that.
+    let use_status_reactions = !use_draft_streaming
+        && resolve_channel_ack_reactions(&ctx, &msg)
+        && target_channel
+            .as_ref()
+            .is_some_and(|ch| ch.supports_status_reactions());
 
     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"has_target_channel": target_channel.is_some(), "use_draft_streaming": use_draft_streaming})), "Streaming decision");
 
     // Partial mode: delta channel for draft updates (progress + text).
-    let (delta_tx, delta_rx) = if use_draft_streaming {
+    let (delta_tx, delta_rx) = if use_draft_streaming || use_status_reactions {
         let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::loop_::DraftEvent>(64);
         (Some(tx), Some(rx))
     } else {
@@ -10376,6 +10438,16 @@ async fn process_channel_message_body(
         } else {
             None
         }
+    } else if let (Some(rx), Some(channel)) = (delta_rx, target_channel.as_ref()) {
+        let channel = Arc::clone(channel);
+        let reply_target = msg.reply_target.clone();
+        let message_id = msg.id.clone();
+        Some(tokio::spawn(run_status_reactions(
+            channel,
+            reply_target,
+            message_id,
+            rx,
+        )))
     } else {
         None
     };
@@ -17508,7 +17580,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 .iter()
                 .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
                 .collect(),
-            effective_tool_names: effective_tool_names.iter().map(|n| (*n).to_string()).collect(),
+            effective_tool_names: effective_tool_names
+                .iter()
+                .map(|n| (*n).to_string())
+                .collect(),
             callable_protocol_exposed,
             skills: skills.clone(),
             identity: agent.identity.clone(),
@@ -25691,6 +25766,88 @@ api_key = "anthropic-key"
         fn alias(&self) -> &str {
             "QuerySecretErrorModelProvider"
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_reactions_follow_each_model_call_and_coalesce() {
+        use zeroclaw_runtime::agent::loop_::{ProgressEvent, StreamDelta};
+        let channel = Arc::new(RecordingChannel::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(run_status_reactions(
+            channel.clone(),
+            "chat".into(),
+            "msg".into(),
+            rx,
+        ));
+        let lifecycle = |e| StreamDelta::Lifecycle(e);
+        tx.send(lifecycle(ProgressEvent::Received)).await.unwrap();
+        tx.send(lifecycle(ProgressEvent::WaitingOnModel))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send(lifecycle(ProgressEvent::ModelResponding))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // A tool round: back to waiting and responding within one gap, so
+        // only the latest is shown.
+        tx.send(lifecycle(ProgressEvent::RunningTool))
+            .await
+            .unwrap();
+        tx.send(lifecycle(ProgressEvent::WaitingOnModel))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tx.send(lifecycle(ProgressEvent::ModelResponding))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(tx);
+        task.await.unwrap();
+        let added: Vec<String> = channel
+            .reactions_added
+            .lock()
+            .await
+            .iter()
+            .map(|(_, _, emoji)| emoji.clone())
+            .collect();
+        assert_eq!(added, ["🤔", "✍", "🤔", "✍"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_reactions_coalesce_changes_inside_the_gap() {
+        use zeroclaw_runtime::agent::loop_::{ProgressEvent, StreamDelta};
+        let channel = Arc::new(RecordingChannel::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(run_status_reactions(
+            channel.clone(),
+            "chat".into(),
+            "msg".into(),
+            rx,
+        ));
+        tx.send(StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Three changes within one second: only the last one is shown.
+        for e in [
+            ProgressEvent::ModelResponding,
+            ProgressEvent::WaitingOnModel,
+            ProgressEvent::ModelResponding,
+        ] {
+            tx.send(StreamDelta::Lifecycle(e)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(tx);
+        task.await.unwrap();
+        let added: Vec<String> = channel
+            .reactions_added
+            .lock()
+            .await
+            .iter()
+            .map(|(_, _, emoji)| emoji.clone())
+            .collect();
+        assert_eq!(added, ["🤔", "✍"]);
     }
 
     #[derive(Default)]

@@ -385,6 +385,10 @@ impl Channel for PacedChannel {
         self.inner.supports_draft_updates()
     }
 
+    fn supports_status_reactions(&self) -> bool {
+        self.inner.supports_status_reactions()
+    }
+
     fn supports_multi_message_streaming(&self) -> bool {
         self.inner.supports_multi_message_streaming()
     }

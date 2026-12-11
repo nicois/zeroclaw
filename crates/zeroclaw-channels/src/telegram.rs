@@ -185,7 +185,93 @@ const TELEGRAM_CONTINUED_PREFIX: &str = "(continued)\n\n";
 const TELEGRAM_CONTINUES_SUFFIX: &str = "\n\n(continues...)";
 const TELEGRAM_FENCE_REOPEN: &str = "```\n";
 const TELEGRAM_FENCE_CLOSE: &str = "```";
-const TELEGRAM_ACK_REACTIONS: &[&str] = &["⚡️", "👌", "👀", "🔥", "👍"];
+// One fixed acknowledgement, so the reaction says one thing: received. The
+// turn then replaces it (see `supports_status_reactions`).
+const TELEGRAM_ACK_REACTIONS: &[&str] = &["👀"];
+
+/// The emoji a bot may react with (Bot API `ReactionTypeEmoji`). Anything else
+/// is rejected by Telegram, so `add_reaction` skips it.
+const TELEGRAM_REACTION_EMOJI: &[&str] = &[
+    "❤",
+    "👍",
+    "👎",
+    "🔥",
+    "🥰",
+    "👏",
+    "😁",
+    "🤔",
+    "🤯",
+    "😱",
+    "🤬",
+    "😢",
+    "🎉",
+    "🤩",
+    "🤮",
+    "💩",
+    "🙏",
+    "👌",
+    "🕊",
+    "🤡",
+    "🥱",
+    "🥴",
+    "😍",
+    "🐳",
+    "❤‍🔥",
+    "🌚",
+    "🌭",
+    "💯",
+    "🤣",
+    "⚡",
+    "🍌",
+    "🏆",
+    "💔",
+    "🤨",
+    "😐",
+    "🍓",
+    "🍾",
+    "💋",
+    "🖕",
+    "😈",
+    "😴",
+    "😭",
+    "🤓",
+    "👻",
+    "👨‍💻",
+    "👀",
+    "🎃",
+    "🙈",
+    "😇",
+    "😨",
+    "🤝",
+    "✍",
+    "🤗",
+    "🫡",
+    "🎅",
+    "🎄",
+    "☃",
+    "💅",
+    "🤪",
+    "🗿",
+    "🆒",
+    "💘",
+    "🙉",
+    "🦄",
+    "😘",
+    "💊",
+    "🙊",
+    "😎",
+    "👾",
+    "🤷‍♂",
+    "🤷",
+    "🤷‍♀",
+    "😡",
+];
+
+/// The form Telegram accepts, or `None` when it is not a bot reaction.
+fn telegram_reaction_emoji(emoji: &str) -> Option<&'static str> {
+    let bare: String = emoji.chars().filter(|c| *c != '\u{FE0F}').collect();
+    TELEGRAM_REACTION_EMOJI.iter().copied().find(|e| *e == bare)
+}
 const TELEGRAM_MEDIA_GROUP_SETTLE_DELAY: Duration = Duration::from_millis(700);
 const TELEGRAM_IDLE_POLL_TIMEOUT_SECS: u64 = 30;
 const TELEGRAM_PENDING_MEDIA_GROUP_POLL_TIMEOUT_SECS: u64 = 1;
@@ -769,6 +855,32 @@ async fn clear_telegram_reaction(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let body = build_telegram_clear_reaction_request(chat_id, message_id);
+    post_telegram_reaction(client, url, bot_token, chat_id, message_id, timeout, body).await
+}
+
+/// Replace the bot's reaction on a message with `emoji`, bounded like the clear.
+async fn set_telegram_reaction(
+    client: &reqwest::Client,
+    url: &str,
+    bot_token: &str,
+    chat_id: &str,
+    message_id: i64,
+    timeout: Duration,
+    emoji: &str,
+) -> anyhow::Result<()> {
+    let body = build_telegram_ack_reaction_request(chat_id, message_id, emoji);
+    post_telegram_reaction(client, url, bot_token, chat_id, message_id, timeout, body).await
+}
+
+async fn post_telegram_reaction(
+    client: &reqwest::Client,
+    url: &str,
+    bot_token: &str,
+    chat_id: &str,
+    message_id: i64,
+    timeout: Duration,
+    body: serde_json::Value,
+) -> anyhow::Result<()> {
     let request = async {
         // `api_url` embeds the bot token, and reqwest puts the URL in transport
         // errors. Neither those errors nor a reflected error body may reach a
@@ -8920,6 +9032,56 @@ Ensure only one `zeroclaw` process is using this bot token."
     /// outlives the bound keeps the clear: the ack task runs it after the add
     /// response, and this returns an error because the withdraw is not yet
     /// confirmed.
+    fn supports_status_reactions(&self) -> bool {
+        self.ack_reactions
+    }
+
+    /// Replace the bot's reaction (a bot has one per message). Emoji Telegram
+    /// does not offer bots, such as the orchestrator's ✅ and ⚠️, are skipped:
+    /// the reaction is then withdrawn by `remove_reaction` alone.
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        let Some(emoji) = telegram_reaction_emoji(emoji) else {
+            return Ok(());
+        };
+        let Some(numeric_message_id) = parse_telegram_message_id(message_id) else {
+            return Ok(());
+        };
+        let (chat_id, _) = Self::parse_reply_target(channel_id);
+        // The acknowledgement must land first, or it would overwrite this.
+        let inflight = self
+            .ack_reactions_in_flight
+            .lock()
+            .remove(&(chat_id.clone(), numeric_message_id));
+        if let Some((state, mut handle)) = inflight
+            && tokio::time::timeout(self.reaction_clear_timeout, &mut handle)
+                .await
+                .is_err()
+        {
+            self.ack_reactions_in_flight
+                .lock()
+                .insert((chat_id.clone(), numeric_message_id), (state, handle));
+            anyhow::bail!(
+                "Telegram acknowledgement for chat_id={chat_id} message_id={numeric_message_id} \
+                 is still in flight; reaction {emoji} not set"
+            );
+        }
+        set_telegram_reaction(
+            &self.http_client(),
+            &self.api_url("setMessageReaction"),
+            &self.bot_token,
+            &chat_id,
+            numeric_message_id,
+            self.reaction_clear_timeout,
+            emoji,
+        )
+        .await
+    }
+
     async fn remove_reaction(
         &self,
         channel_id: &str,
@@ -9851,6 +10013,18 @@ mod tests {
             let emoji = random_telegram_ack_reaction();
             assert!(TELEGRAM_ACK_REACTIONS.contains(&emoji));
         }
+    }
+
+    #[test]
+    fn only_bot_reactions_are_set() {
+        assert_eq!(telegram_reaction_emoji("🤔"), Some("🤔"));
+        assert_eq!(telegram_reaction_emoji("✍️"), Some("✍"));
+        assert_eq!(telegram_reaction_emoji("⚡️"), Some("⚡"));
+        assert_eq!(telegram_reaction_emoji("👀"), Some("👀"));
+        assert_eq!(telegram_reaction_emoji("\u{2705}"), None); // ✅
+        assert_eq!(telegram_reaction_emoji("\u{26A0}\u{FE0F}"), None); // ⚠️
+        assert_eq!(telegram_reaction_emoji("🚫"), None);
+        assert_eq!(TELEGRAM_REACTION_EMOJI.len(), 73);
     }
 
     #[test]

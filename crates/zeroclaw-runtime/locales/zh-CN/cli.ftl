@@ -1146,6 +1146,7 @@ channel-runtime-malformed-tool-output = 我生成了内部工具调用格式错�
 channel-runtime-progress-received = 已收到
 channel-runtime-progress-planning = 正在规划
 channel-runtime-progress-waiting-on-model = 正在等待模型
+channel-runtime-progress-model-responding = 模型正在回复
 channel-runtime-progress-running-tool = 正在运行工具
 channel-runtime-progress-compacting-context = 正在压缩上下文
 channel-runtime-progress-finalizing-response = 正在完成回复

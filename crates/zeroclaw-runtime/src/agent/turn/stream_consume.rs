@@ -158,6 +158,9 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     let mut visible_event_output = false;
     let mut replay_blocking_activity = false;
     let mut forwarded_text = String::new();
+    // The first streamed event of any kind (reasoning included) tells a
+    // channel that the model has picked the request up.
+    let mut announced_responding = false;
 
     macro_rules! forward_visible {
         ($text:expr, $count_visible:tt) => {{
@@ -222,6 +225,17 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         let Some(event_result) = next_chunk else {
             break;
         };
+
+        if !announced_responding && event_result.is_ok() {
+            announced_responding = true;
+            if let Some(tx) = delta_sender {
+                let _ = tx
+                    .send(StreamDelta::Lifecycle(
+                        zeroclaw_api::channel::ProgressEvent::ModelResponding,
+                    ))
+                    .await;
+            }
+        }
 
         let event = match event_result {
             Ok(event) => event,
