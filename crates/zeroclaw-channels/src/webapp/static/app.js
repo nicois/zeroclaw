@@ -192,6 +192,10 @@ function renderPairing() {
 
 /** message id -> {id, direction, body, reaction, created_at, ...} */
 const messages = new Map();
+/** message id -> the rendered row for that message, kept in step with
+ * `messages` so a render only touches what changed. Cleared wherever
+ * `messages` is cleared. */
+const messageRows = new Map();
 let latestSeq = 0;
 let streamController = null;
 let streamBackoffMs = 1000;
@@ -450,24 +454,157 @@ function appendFormatted(bubble, body) {
   flushPara();
 }
 
-function renderMessages(list) {
-  list.replaceChildren();
-  for (const m of orderedMessages()) {
-    const row = el("div", "msg " + (m.direction === "in" ? "in" : "out"));
-    const bubble = el("div", "bubble");
-    appendFormatted(bubble, m.body);
-    for (const att of m.attachments || []) bubble.append(attachmentNode(att));
-    row.append(bubble);
-    if (m.pending) {
-      row.append(el("div", "meta pending-mark", STRINGS.sending));
-    } else {
-      row.append(el("div", "meta", formatTime(m.created_at)));
-      if (m.reaction) row.append(el("div", "reaction", m.reaction));
-      if (m.failed) row.append(retryButton(m, list));
-    }
-    list.append(row);
+// ── incremental message rendering ────────────────────────────────
+// Rows live in `messageRows`, keyed by message id. A render creates rows
+// for new messages, updates only the parts of an existing row whose state
+// changed, and removes rows for dropped messages. Rebuilding everything on
+// every SSE frame would stop audio mid-clip, refetch images and yank the
+// scroll to the bottom.
+
+/** Stable key for a message's attachment set; a change means the
+ * attachment nodes must be rebuilt. */
+function attachSignature(atts) {
+  let sig = "";
+  for (const a of atts) {
+    sig += (a.file_id ?? "") + "\u0000" + (a.name ?? "") + "\u0000" + (a.mime ?? "") + "\u0001";
   }
-  list.scrollTop = list.scrollHeight;
+  return sig;
+}
+
+/** True when the reader sits at (or within ~40px of) the bottom, i.e. wants
+ * to follow new messages. Measured before a render mutates the list. */
+function isNearBottom(list) {
+  return list.scrollHeight - list.scrollTop - list.clientHeight <= 40;
+}
+
+/** Empty row skeleton; `syncMessage` fills it and updates the parts later. */
+function createMessageRow() {
+  const row = el("div", "msg");
+  const bubble = el("div", "bubble");
+  row.append(bubble);
+  return { row, bubble, atts: [], last: null };
+}
+
+/** Redraw an existing row's body, keeping its attachment nodes. Body markup
+ * sits before the attachments, so it is inserted ahead of the first one
+ * (appended when there are none). */
+function redrawBody(e, body) {
+  const keep = new Set(e.atts);
+  for (const child of Array.from(e.bubble.children)) {
+    if (!keep.has(child)) child.remove();
+  }
+  const frag = document.createDocumentFragment();
+  appendFormatted(frag, body);
+  e.bubble.insertBefore(frag, e.atts[0] || null);
+}
+
+/** Redraw an existing row's attachment nodes; returns the new nodes so the
+ * caller can store them on the entry. */
+function redrawAttachments(e, atts) {
+  for (const node of e.atts) node.remove();
+  const nodes = [];
+  for (const att of atts) {
+    const node = attachmentNode(att);
+    nodes.push(node);
+    e.bubble.append(node);
+  }
+  return nodes;
+}
+
+/** Redraw the small tail under the bubble (time / "sending…", reaction,
+ * retry button). These are cheap nodes, so rebuilding them together is
+ * simpler than tracking each one. */
+function redrawTail(e, m, list) {
+  for (const child of Array.from(e.row.children)) {
+    if (child !== e.bubble) child.remove();
+  }
+  if (m.pending) {
+    e.row.append(el("div", "meta pending-mark", STRINGS.sending));
+  } else {
+    e.row.append(el("div", "meta", formatTime(m.created_at)));
+    if (m.reaction) e.row.append(el("div", "reaction", m.reaction));
+    if (m.failed) e.row.append(retryButton(m, list));
+  }
+}
+
+/** Create-or-update one message's row. Only parts whose state changed are
+ * touched, so an unrelated event never rebuilds a row's media. */
+function syncMessage(e, m, list) {
+  const direction = m.direction === "in" ? "in" : "out";
+  const body = m.body ?? "";
+  const atts = Array.isArray(m.attachments) ? m.attachments : [];
+  const attKey = attachSignature(atts);
+  const pending = !!m.pending;
+  const failed = !!m.failed;
+  const reaction = m.reaction || null;
+  const createdAt = m.created_at;
+
+  if (!e.last) {
+    // First draw: build every part.
+    e.row.className = "msg " + direction;
+    appendFormatted(e.bubble, body);
+    e.atts = redrawAttachments(e, atts);
+    redrawTail(e, m, list);
+    e.last = { direction, body, attKey, pending, failed, reaction, createdAt };
+    return;
+  }
+
+  const last = e.last;
+  if (last.direction !== direction) {
+    e.row.className = "msg " + direction;
+    last.direction = direction;
+  }
+  if (last.body !== body) {
+    redrawBody(e, body);
+    last.body = body;
+  }
+  if (last.attKey !== attKey) {
+    e.atts = redrawAttachments(e, atts);
+    last.attKey = attKey;
+  }
+  if (last.pending !== pending || last.failed !== failed ||
+      last.reaction !== reaction || last.createdAt !== createdAt) {
+    redrawTail(e, m, list);
+    last.pending = pending;
+    last.failed = failed;
+    last.reaction = reaction;
+    last.createdAt = createdAt;
+  }
+}
+
+function renderMessages(list) {
+  // Follow the conversation only when the reader is already at the bottom;
+  // measured before any mutation so scrolling up is never interrupted.
+  const stick = isNearBottom(list);
+
+  const ordered = orderedMessages();
+
+  // Remove rows whose message is gone.
+  const wanted = new Set();
+  for (const m of ordered) wanted.add(m.id);
+  for (const key of Array.from(messageRows.keys())) {
+    if (!wanted.has(key)) {
+      messageRows.get(key).row.remove();
+      messageRows.delete(key);
+    }
+  }
+
+  // Place each row in order. The cursor walk with insertBefore preserves
+  // the server-id order (unsent/pending last) and leaves room for future
+  // date separators to be interleaved without reworking this loop.
+  let cursor = list.firstChild;
+  for (const m of ordered) {
+    let e = messageRows.get(m.id);
+    if (!e) {
+      e = createMessageRow();
+      messageRows.set(m.id, e);
+    }
+    syncMessage(e, m, list);
+    if (cursor !== e.row) list.insertBefore(e.row, cursor);
+    cursor = e.row.nextSibling;
+  }
+
+  if (stick) list.scrollTop = list.scrollHeight;
 }
 
 async function syncAll(list) {
@@ -775,6 +912,7 @@ function renderChat() {
       }
       clearSession();
       messages.clear();
+      messageRows.clear();
       blobUrls.clear();
       uploadedFiles.clear();
       latestSeq = 0;
@@ -957,6 +1095,7 @@ document.addEventListener("visibilitychange", () => {
 
 function startChat() {
   messages.clear();
+  messageRows.clear();
   latestSeq = 0;
   renderChat();
 }
