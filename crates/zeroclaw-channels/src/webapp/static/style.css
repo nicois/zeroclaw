@@ -189,7 +189,7 @@ button:disabled { opacity: 0.5; cursor: default; }
   gap: 8px;
   align-items: flex-end;
   padding: 8px 12px;
-  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  padding-bottom: calc(8px + env(safe-area-inset-bottom) + var(--keyboard-inset, 0px));
   border-top: 1px solid var(--border);
   background: var(--surface);
 }

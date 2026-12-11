@@ -1209,10 +1209,81 @@ function renderChat() {
   })();
 
   chatList = list;
+  chatInput = input;
 }
 
 /** The current chat's message list, for the visibility handler below. */
 let chatList = null;
+
+// ── soft-keyboard awareness ──────────────────────────────────────
+// On iOS Safari (tab and standalone) and parts of Chrome Android the soft
+// keyboard overlays the layout viewport instead of resizing it. The layout
+// is a fixed 100%-height flex column, so the composer — Send button and
+// newest bubble included — hides behind the keys. Measure the overlap from
+// window.visualViewport and expose it as --keyboard-inset, extra bottom
+// padding on .composer: the flex column shrinks the message list to match,
+// so the conversation stays fully visible without any scrolling. Browsers
+// without visualViewport keep today's behaviour (feature-detect below);
+// desktop window resizes are filtered out by the focus gate.
+
+const visualViewport = window.visualViewport || null;
+/** Current composer textarea; null outside the chat screen. */
+let chatInput = null;
+/** Visual-viewport height last seen with no keyboard open, CSS px. */
+let vvBaseHeight = 0;
+/** The --keyboard-inset currently applied, CSS px. */
+let kbInset = 0;
+
+function setKbInset(px) {
+  if (px === kbInset) return;
+  // Growing the composer shrinks the message list, which must not break
+  // the stick-to-bottom rule: remember whether the reader was at the
+  // bottom, then re-pin once the new padding has taken effect (reading
+  // scrollHeight forces the layout synchronously).
+  const pinned = chatList ? isNearBottom(chatList) : false;
+  kbInset = px;
+  document.documentElement.style.setProperty("--keyboard-inset", px + "px");
+  if (chatList && pinned) chatList.scrollTop = chatList.scrollHeight;
+}
+
+/** One idempotent pass over the viewport state: cheap enough to run from
+ * every resize event and on composer focus, so events never pile up. */
+function evalKeyboard() {
+  if (!visualViewport) return;
+  const h = visualViewport.height;
+  // A focused composer signals a soft keyboard is (about to be) up. With
+  // none focused, any height change is rotation or a desktop window
+  // resize: track it as the new keyboard-free baseline instead.
+  if (!chatInput || document.activeElement !== chatInput) {
+    vvBaseHeight = h;
+    setKbInset(0);
+    return;
+  }
+  if (vvBaseHeight <= 0) vvBaseHeight = h;
+  const overlap = vvBaseHeight - h;
+  // Under the threshold it is not a keyboard (animation frames, small
+  // resizes); cap the inset at what a keyboard can plausibly occupy.
+  const px =
+    overlap > 100
+      ? Math.min(Math.round(overlap), Math.round(vvBaseHeight / 2))
+      : 0;
+  setKbInset(px);
+}
+
+if (visualViewport) {
+  visualViewport.addEventListener("resize", evalKeyboard);
+  visualViewport.addEventListener("scroll", evalKeyboard);
+}
+// Some Android builds report through window.resize instead of (or beside)
+// visualViewport; both funnel into the same idempotent pass. Registered
+// once for the page's lifetime, so startChat cycles never stack listeners.
+window.addEventListener("resize", evalKeyboard);
+// Delegated focus tracking: one listener forever, the old composer node is
+// simply replaced between sessions.
+document.addEventListener("focusin", (e) => {
+  if (e.target === chatInput) evalKeyboard();
+});
+evalKeyboard(); // establish the keyboard-free baseline at load
 
 // Coming back to the app (unlocking the phone, switching back): the stream
 // may have died silently while hidden, so reopen it now rather than waiting
