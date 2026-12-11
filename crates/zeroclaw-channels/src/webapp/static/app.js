@@ -935,6 +935,10 @@ async function sendChatMessage(text, fileIds, clientMsgId, list, createdAt) {
     attachments: fileIds.map(uploadedFileMeta),
   });
   renderMessages(list);
+  // Sending is an intent to watch the reply: land at the bottom even if the
+  // reader was scrolled back through history while composing. From here on
+  // isNearBottom is true, so streaming responses keep following naturally.
+  list.scrollTop = list.scrollHeight;
   try {
     const res = await api("api/messages", {
       method: "POST",
