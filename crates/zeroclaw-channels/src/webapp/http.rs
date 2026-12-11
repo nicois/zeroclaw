@@ -398,6 +398,17 @@ async fn post_pair(
 
 /// Device names come from the pairing form: trimmed, capped at 64 chars on a
 /// char boundary, with a fallback for empty input.
+/// Whether the media pipeline leaves this attachment unhandled, so the agent
+/// needs a `[Document: ...]` line to reach it.
+fn attachment_needs_document_marker(media: &MediaAttachment) -> bool {
+    use zeroclaw_api::media::MediaKind;
+    match media.kind() {
+        MediaKind::Audio | MediaKind::Video => false,
+        MediaKind::Image => media.provider_loadable_image_mime().is_none(),
+        _ => true,
+    }
+}
+
 fn sanitize_device_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -490,20 +501,36 @@ async fn post_messages(
     };
     let mut medias = Vec::with_capacity(rows.len());
     let mut entries = Vec::with_capacity(rows.len());
+    // `[Document: name] path` lines for the agent, one per attachment the
+    // media pipeline has no handler for.
+    let mut document_lines = Vec::new();
     for (file_id, file) in &rows {
         // Read outside the store lock: a large file must not stall it.
         let data = match std::fs::read(&file.path) {
             Ok(data) => data,
             Err(_) => return api_error(StatusCode::BAD_REQUEST, "bad_file_id"),
         };
-        medias.push(MediaAttachment {
+        let mut media = MediaAttachment {
             file_name: file.name.clone(),
             data,
             mime_type: Some(file.mime.clone()),
-            // The web app renders attachments itself; no marker is rendered
-            // into the text (same choice as `email_channel.rs`).
             marker: None,
-        });
+        };
+        // Audio, video and loadable images go to the media pipeline, which
+        // transcribes or inlines them. Anything else (a PDF, a spreadsheet,
+        // an image format the provider cannot load) would reach the agent as
+        // nothing at all, so the agent gets the saved file's path, as the
+        // Telegram and Signal channels give it. The file already sits in the
+        // agent's workspace, under `webapp_files/`, with a marker-safe name.
+        if attachment_needs_document_marker(&media) {
+            let target = file.path.clone();
+            document_lines.push(format!("[Document: {}] {target}", file.name));
+            media.marker = Some(zeroclaw_api::media::RenderedMarker {
+                target,
+                kind: zeroclaw_api::media::MarkerKind::Document,
+            });
+        }
+        medias.push(media);
         entries.push(serde_json::json!({
             "file_id": file_id,
             "name": file.name,
@@ -538,12 +565,21 @@ async fn post_messages(
         // cannot be delivered.
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    // The stored row keeps what the user typed; only the agent's copy
+    // carries the document lines.
+    let content = if document_lines.is_empty() {
+        body.text.clone()
+    } else if body.text.trim().is_empty() {
+        document_lines.join("\n")
+    } else {
+        format!("{}\n\n{}", body.text, document_lines.join("\n"))
+    };
     let msg = ChannelMessage {
         id: id.to_string(),
         sender: auth.user.clone(),
         platform_sender_id: Some(auth.user.clone()),
         reply_target: auth.user.clone(),
-        content: body.text.clone(),
+        content,
         channel: "webapp".to_string(),
         channel_alias: Some(state.alias.clone()),
         timestamp: u64::try_from(store::now_millis() / 1000).unwrap_or(0),
@@ -1592,6 +1628,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn documents_reach_the_agent_as_a_path_and_photos_do_not() {
+        // Smallest valid PNG: a 1x1 transparent pixel.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+        let mut ids = Vec::new();
+        for (name, mime, bytes) in [
+            ("report.pdf", "application/pdf", b"%PDF-1.4 test".to_vec()),
+            ("photo.png", "image/png", PNG_1X1.to_vec()),
+        ] {
+            let res = client
+                .post(srv.url("/api/uploads"))
+                .bearer_auth(&token)
+                .header("X-File-Name", name)
+                .header("Content-Type", mime)
+                .body(bytes)
+                .send()
+                .await
+                .expect("upload");
+            assert_eq!(res.status(), StatusCode::OK, "{name}");
+            let v: serde_json::Value = res.json().await.expect("json");
+            ids.push(v["file_id"].as_str().expect("file_id").to_string());
+        }
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "with-doc",
+                "text": "have a look",
+                "file_ids": ids,
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        let lines: Vec<&str> = msg.content.lines().collect();
+        assert_eq!(lines[0], "have a look");
+        let doc = lines.last().expect("a document line");
+        let path = doc
+            .strip_prefix("[Document: report.pdf] ")
+            .unwrap_or_else(|| panic!("no document line in {:?}", msg.content));
+        assert_eq!(std::fs::read(path).expect("saved copy"), b"%PDF-1.4 test");
+        assert!(
+            !msg.content.contains("photo.png"),
+            "photos go to the media pipeline"
+        );
+        assert_eq!(
+            msg.attachments[0].marker.as_ref().map(|m| m.kind),
+            Some(zeroclaw_api::media::MarkerKind::Document)
+        );
+        assert!(msg.attachments[1].marker.is_none());
+    }
+
+    #[tokio::test]
     async fn messages_with_file_ids_forward_attachments() {
         let mut srv = spawn_server(vec!["nick".to_string()]).await;
         let token = srv.seed_device("nick");
@@ -1633,6 +1736,7 @@ mod tests {
         assert_eq!(att.file_name, "note.txt");
         assert_eq!(att.data, b"hello file".to_vec());
         assert_eq!(att.mime_type.as_deref(), Some("text/plain"));
-        assert!(att.marker.is_none(), "the PWA renders attachments itself");
+        // A text file has no media-pipeline handler, so the agent gets its path.
+        assert!(msg.content.starts_with("look\n\n[Document: note.txt] "));
     }
 }

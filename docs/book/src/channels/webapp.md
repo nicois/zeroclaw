@@ -136,6 +136,20 @@ Mozilla) but are end-to-end encrypted to your browser, and by default carry
 no message text. Set `notification_preview = true` if you want the first 120
 characters of a reply in the notification instead.
 
+## Files and voice notes
+
+The app can attach files and record voice notes. Uploads are saved in the
+agent's workspace under `webapp_files/`, limited by `max_upload_bytes`.
+
+- Voice notes and audio files are transcribed when `[media_pipeline]` and
+  transcription are set up.
+- Photos go to the vision model when `[multimodal]` names one.
+- Anything else, such as a PDF, reaches the agent as a
+  `[Document: name] <path>` line, so it can open the file with its file tools.
+
+A reverse proxy needs its own upload limit raised to match: nginx's default
+`client_max_body_size` is 1 MB.
+
 ## Privacy notes
 
 - Messages travel over TLS between phone and host. Without a reverse proxy
