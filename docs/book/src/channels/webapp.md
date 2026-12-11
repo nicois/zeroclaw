@@ -90,6 +90,12 @@ location /nick/ {
 }
 ```
 
+If the proxy reaches the ZeroClaw host over a network you trust, you can
+skip TLS on that hop instead: leave the TLS paths unset, set
+`allow_plain_http = true`, and use `proxy_pass http://...`. Messages and
+device tokens then cross that network unencrypted, and a copied token works
+through the proxy until the device is revoked.
+
 nginx redirects `/nick` to `/nick/` itself. The app must be opened with the
 trailing slash so its relative URLs resolve under the prefix.
 

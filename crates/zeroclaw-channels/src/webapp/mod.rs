@@ -212,6 +212,7 @@ pub struct WebAppChannel {
     public_url: String,
     tls_cert_path: Option<String>,
     tls_key_path: Option<String>,
+    allow_plain_http: bool,
     app_dir: Option<PathBuf>,
     history_days: u32,
     data_dir: PathBuf,
@@ -245,6 +246,7 @@ impl WebAppChannel {
             public_url: config.public_url.clone(),
             tls_cert_path: config.tls_cert_path.clone(),
             tls_key_path: config.tls_key_path.clone(),
+            allow_plain_http: config.allow_plain_http,
             app_dir: config.app_dir.as_ref().map(PathBuf::from),
             history_days: config.history_days,
             data_dir,
@@ -297,9 +299,10 @@ impl WebAppChannel {
             .unwrap_or(false);
         match (&self.tls_cert_path, &self.tls_key_path) {
             (Some(_), Some(_)) => {}
-            (None, None) if loopback => {}
+            (None, None) if loopback || self.allow_plain_http => {}
             (None, None) => bail!(
-                "webapp.{alias}: TLS is required unless listen_addr is loopback",
+                "webapp.{alias}: TLS is required unless listen_addr is loopback \
+                 (or allow_plain_http is set, for a reverse proxy on a trusted network)",
                 alias = self.alias
             ),
             _ => bail!(
@@ -894,6 +897,24 @@ mod tests {
         assert!(
             err.contains("TLS is required unless listen_addr is loopback"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn plain_http_on_a_lan_address_needs_the_explicit_opt_in() {
+        // The public URL is the proxy's https address; the hop behind it is
+        // plain HTTP only because the operator said so.
+        let mut cfg = config("10.0.0.5:8095", "https://example.net/nick/");
+        assert!(
+            WebAppChannel::new("test", &cfg, PathBuf::from("/tmp"), Arc::new(Vec::new))
+                .validate()
+                .is_err()
+        );
+        cfg.allow_plain_http = true;
+        assert!(
+            WebAppChannel::new("test", &cfg, PathBuf::from("/tmp"), Arc::new(Vec::new))
+                .validate()
+                .is_ok()
         );
     }
 

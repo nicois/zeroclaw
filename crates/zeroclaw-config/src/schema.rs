@@ -18083,6 +18083,14 @@ pub struct WebAppConfig {
     #[tab(Advanced)]
     #[serde(default)]
     pub public_url: String,
+    /// Serve plain HTTP on a non-loopback `listen_addr`. Only for a reverse
+    /// proxy that terminates TLS and reaches this host over a network you
+    /// trust: on that hop, messages and device tokens travel unencrypted, and
+    /// a copied token works through the proxy until the device is revoked.
+    /// Ignored when TLS paths are set. Default: `false`.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub allow_plain_http: bool,
     /// PEM certificate chain for TLS. Set together with `tls_key_path`, or
     /// leave both unset and bind a loopback `listen_addr`.
     #[tab(Advanced)]
