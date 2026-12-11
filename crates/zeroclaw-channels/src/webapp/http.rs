@@ -1195,6 +1195,10 @@ mod tests {
     }
 
     async fn spawn_server(peers: Vec<String>) -> TestServer {
+        spawn_server_with_app_dir(peers, None).await
+    }
+
+    async fn spawn_server_with_app_dir(peers: Vec<String>, app_dir: Option<PathBuf>) -> TestServer {
         let dir = TempDir::new().expect("tempdir");
         let db_path = store::Store::db_path(dir.path(), "test");
         let workspace = dir.path().join("ws");
@@ -1213,7 +1217,7 @@ mod tests {
                 Arc::new(move || peers.lock().expect("peers lock").clone())
             },
             public_url: "http://127.0.0.1".to_string(),
-            app_dir: None,
+            app_dir,
             notify: Arc::new(Notify::new()),
             connected: Arc::clone(&connected),
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
@@ -1320,6 +1324,29 @@ mod tests {
         assert_eq!(body["name"], TEST_TITLE);
         assert_eq!(body["short_name"], TEST_TITLE);
         assert_eq!(body["icons"][0]["src"], "icon.png");
+    }
+
+    #[tokio::test]
+    async fn app_dir_manifest_cannot_shadow_the_generated_one() {
+        // .20 ships an app_dir whose on-disk manifest says "Chat"; the
+        // generated manifest must win regardless of the override.
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("manifest.webmanifest"),
+            br#"{"name": "Chat", "short_name": "Chat"}"#,
+        )
+        .expect("write override manifest");
+        let srv =
+            spawn_server_with_app_dir(vec!["alex".to_string()], Some(dir.path().to_path_buf()))
+                .await;
+        let res = reqwest::Client::new()
+            .get(srv.url("/manifest.webmanifest"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["name"], TEST_TITLE);
     }
 
     #[tokio::test]
