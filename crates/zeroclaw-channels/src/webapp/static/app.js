@@ -62,6 +62,19 @@ const STRINGS = {
   clearHistoryConfirm: "Tap again to confirm",
 };
 
+// The server is the single source for the app title (`notification_title`
+// config): boot fetches it from api/me and applies it to the tab title and
+// header. STRINGS.appTitle is only the pre-fetch fallback.
+let appTitle = null;
+let titleEl = null;
+
+function applyTitle(t) {
+  if (!t) return;
+  appTitle = t;
+  document.title = t;
+  if (titleEl) titleEl.textContent = t;
+}
+
 const KEYS = {
   token: "webapp.token",
   user: "webapp.user",
@@ -1124,7 +1137,8 @@ function renderChat() {
 
   // Header with a small menu (sign out this device).
   const header = el("div", "chat-header");
-  header.append(el("div", "title", STRINGS.appTitle));
+  titleEl = el("div", "title", appTitle || STRINGS.appTitle);
+  header.append(titleEl);
   const menuBtn = el("button", "menu-btn", "⋯");
   header.append(menuBtn);
   chat.append(header);
@@ -1568,6 +1582,12 @@ function startChat() {
   cancelBlobRetries();
   latestSeq = 0;
   renderChat();
+  // The configured brand title arrives post-login: startChat is the shared
+  // entry point for boot-with-token and for in-page pairing completion.
+  void api("api/me")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => d && applyTitle(d.title))
+    .catch(() => {});
   // Self-heal a stale push subscription; refresh the menu if it is open.
   void healPushSubscription().then(() => syncNotifMenu());
 }

@@ -18107,7 +18107,8 @@ pub struct WebAppConfig {
     #[tab(Advanced)]
     #[serde(default)]
     pub app_dir: Option<String>,
-    /// Title shown on push notifications. Default: `ZeroClaw`.
+    /// Title shown on push notifications and the PWA chrome (tab title,
+    /// header, installed-app label). Default: `ZeroClaw`.
     #[tab(Behavior)]
     #[serde(default = "default_webapp_notification_title")]
     pub notification_title: String,

@@ -116,6 +116,38 @@ pub(crate) fn static_asset(app_dir: Option<&Path>, name: &str) -> Option<Respons
     builder.body(Body::from(body)).ok()
 }
 
+/// Generate the PWA manifest with the configured title. The manifest is
+/// derived from config — `notification_title` is the single source for the
+/// push-notification title and the PWA chrome — so it is templated here
+/// rather than served from the embedded copy or an override dir. Field set
+/// mirrors `static/manifest.webmanifest`.
+pub(crate) fn manifest_response(title: &str) -> Response {
+    let body = ::serde_json::json!({
+        "name": title,
+        "short_name": title,
+        "start_url": ".",
+        "scope": ".",
+        "display": "standalone",
+        "background_color": "#111418",
+        "theme_color": "#111418",
+        "icons": [
+            {
+                "src": "icon.png",
+                "sizes": "256x256",
+                "type": "image/png",
+                "purpose": "any"
+            }
+        ],
+    });
+    Response::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/manifest+json",
+        )
+        .body(Body::from(body.to_string()))
+        .expect("manifest response builds")
+}
+
 /// Outbound media marker kinds the web app renders (design §6.6 step 2).
 const OUTBOUND_MARKER_KINDS: &[&str] = &["IMAGE", "DOCUMENT", "AUDIO", "VOICE", "VIDEO"];
 
@@ -384,6 +416,7 @@ impl Channel for WebAppChannel {
         };
         let state = http::AppState {
             alias: self.alias.clone(),
+            title: self.notification_title.clone(),
             store: Arc::new(tokio::sync::Mutex::new(store)),
             tx: Some(tx),
             peer_resolver: self.peer_resolver.clone(),

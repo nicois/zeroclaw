@@ -25,7 +25,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use zeroclaw_api::channel::ChannelMessage;
 use zeroclaw_api::media::MediaAttachment;
 
-use crate::webapp::{pairing, push, static_asset, store, write_workspace_file};
+use crate::webapp::{manifest_response, pairing, push, static_asset, store, write_workspace_file};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
@@ -52,6 +52,10 @@ const SSE_PING_INTERVAL_SECS: u64 = 25;
 #[derive(Clone)]
 pub struct AppState {
     pub alias: String,
+    /// Single source for the app title: it titles push
+    /// notifications and the PWA chrome (tab title, header, installed-app
+    /// label). Comes from the channel's `notification_title` config.
+    pub title: String,
     pub store: Arc<Mutex<store::Store>>,
     /// Orchestrator receiver. Present for the daemon's listener; one-shot
     /// instances build no router, so nothing sends through a `None` here.
@@ -267,6 +271,12 @@ impl FromRequestParts<AppState> for AuthDevice {
 // ── static PWA files ─────────────────────────────────────────────
 
 async fn static_response(state: &AppState, name: &str) -> Response {
+    // The manifest is config-derived, not content: its title comes from
+    // `notification_title`, so it is always generated here and the override
+    // dir must not be able to shadow it.
+    if name == "manifest.webmanifest" {
+        return manifest_response(&state.title);
+    }
     match static_asset(state.app_dir.as_deref(), name) {
         Some(response) => response,
         None => not_found().await,
@@ -426,6 +436,8 @@ struct MeResponse {
     device_id: String,
     /// base64url uncompressed P-256 point: the browser's applicationServerKey.
     vapid_public_key: String,
+    /// Configured app title: the PWA applies it to the tab title and header.
+    title: String,
 }
 
 async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
@@ -443,6 +455,7 @@ async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
         user: auth.user,
         device_id: auth.device_id,
         vapid_public_key,
+        title: state.title.clone(),
     })
     .into_response()
 }
@@ -1137,6 +1150,10 @@ mod tests {
 
     use super::*;
 
+    /// Distinctive configured title for the test router: `/api/me` and the
+    /// generated manifest must echo it.
+    const TEST_TITLE: &str = "Test Channel Title";
+
     /// A running server on an ephemeral loopback port, plus the handles the
     /// tests need to seed state and observe forwarded messages.
     struct TestServer {
@@ -1186,6 +1203,7 @@ mod tests {
         let connected: ConnectedDevices = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let state = AppState {
             alias: "test".to_string(),
+            title: TEST_TITLE.to_string(),
             store: Arc::new(Mutex::new(
                 store::Store::open(&db_path).expect("store opens"),
             )),
@@ -1279,6 +1297,29 @@ mod tests {
                 .expect("put");
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
         }
+    }
+
+    #[tokio::test]
+    async fn manifest_is_generated_with_the_configured_title() {
+        // The manifest is templated from config, never served from disk or
+        // the embedded copy, so the configured title reaches the install.
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let res = reqwest::Client::new()
+            .get(srv.url("/manifest.webmanifest"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .expect("content type"),
+            "application/manifest+json"
+        );
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["name"], TEST_TITLE);
+        assert_eq!(body["short_name"], TEST_TITLE);
+        assert_eq!(body["icons"][0]["src"], "icon.png");
     }
 
     #[tokio::test]
@@ -1417,6 +1458,7 @@ mod tests {
         let me_body: serde_json::Value = me.json().await.expect("json");
         assert_eq!(me_body["user"], "alex");
         assert_eq!(me_body["device_id"], device_id);
+        assert_eq!(me_body["title"], TEST_TITLE);
 
         // The code is single use.
         let replay = client
