@@ -5,7 +5,7 @@
 // the `push` handler at the bottom of this file.
 
 
-const CACHE_NAME = "chat-shell-2"; // bumped 2026-12-12: retires the pre-retention-series shell from phones
+const CACHE_NAME = "chat-shell-3"; // bumped 2026-12-12: retires the pre-menu-dismiss shell from phones
 
 // The app may live under a reverse-proxy prefix (/nick/), so every path is
 // taken relative to this worker's scope.
