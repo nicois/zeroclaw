@@ -24644,7 +24644,7 @@ impl Config {
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
             .chain(rows("webhook", &c.webhook))
-        .chain(rows("webapp", &c.webapp))
+            .chain(rows("webapp", &c.webapp))
             .chain(rows("imessage", &c.imessage))
             .chain(rows("matrix", &c.matrix))
             .chain(rows("signal", &c.signal))
