@@ -3,6 +3,9 @@
 // States: not-paired (pairing form) and chat (message list + composer).
 // All user-facing text lives in STRINGS below so the app can be localised
 // later. Message bodies are only ever inserted via textContent.
+//
+// Every URL is relative ("api/me", not "/api/me"), so the app works both at
+// the root of its own host and under a reverse-proxy prefix such as /nick/.
 
 "use strict";
 
@@ -140,7 +143,7 @@ function renderPairing() {
     button.disabled = true;
     error.textContent = "";
     try {
-      const res = await fetch("/api/pair", {
+      const res = await fetch("api/pair", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: code, device_name: nameInput.value.trim() }),
@@ -178,6 +181,10 @@ let latestSeq = 0;
 let streamController = null;
 let streamBackoffMs = 1000;
 let streamStopped = true;
+
+/** The server pings every 25 s. A connection silent for longer than this is
+ * presumed dead (common after a phone sleeps) and is reopened. */
+const STREAM_SILENCE_MS = 60000;
 
 function formatTime(ms) {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -226,7 +233,7 @@ function uploadedFileMeta(fileId) {
 function blobUrlFor(fileId) {
   let pending = blobUrls.get(fileId);
   if (!pending) {
-    pending = api("/api/files/" + encodeURIComponent(fileId))
+    pending = api("api/files/" + encodeURIComponent(fileId))
       .then((res) => {
         if (!res.ok) throw new Error("file fetch failed");
         return res.blob();
@@ -282,9 +289,18 @@ function retryButton(m, list) {
   return retry;
 }
 
+/** Server messages in id order (ids grow with time across both directions),
+ * then messages not yet accepted by the server, in the order typed. */
+function orderedMessages() {
+  const all = Array.from(messages.values());
+  const sent = all.filter((m) => typeof m.id === "number").sort((a, b) => a.id - b.id);
+  const unsent = all.filter((m) => typeof m.id !== "number");
+  return sent.concat(unsent);
+}
+
 function renderMessages(list) {
   list.replaceChildren();
-  for (const m of messages.values()) {
+  for (const m of orderedMessages()) {
     const row = el("div", "msg " + (m.direction === "in" ? "in" : "out"));
     const bubble = el("div", "bubble", m.body);
     for (const att of m.attachments || []) bubble.append(attachmentNode(att));
@@ -304,7 +320,7 @@ function renderMessages(list) {
 async function syncAll(list) {
   // Page from the beginning until the server has nothing more.
   for (;;) {
-    const res = await api("/api/sync?after=" + latestSeq + "&limit=500");
+    const res = await api("api/sync?after=" + latestSeq + "&limit=500");
     if (!res.ok) throw new Error("sync failed");
     const data = await res.json();
     for (const event of data.events || []) applyEvent(event);
@@ -330,7 +346,7 @@ function startStream(list) {
     while (!streamStopped) {
       streamController = new AbortController();
       try {
-        const res = await fetch("/api/stream?after=" + latestSeq, {
+        const res = await fetch("api/stream?after=" + latestSeq, {
           headers: { Authorization: "Bearer " + token },
           signal: streamController.signal,
         });
@@ -345,9 +361,13 @@ function startStream(list) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        const controller = streamController;
+        let watchdog = setTimeout(() => controller.abort(), STREAM_SILENCE_MS);
         for (;;) {
           const { done, value } = await reader.read();
+          clearTimeout(watchdog);
           if (done) break;
+          watchdog = setTimeout(() => controller.abort(), STREAM_SILENCE_MS);
           buffer += decoder.decode(value, { stream: true });
           let sep;
           while ((sep = buffer.indexOf("\n\n")) !== -1) {
@@ -401,15 +421,16 @@ async function postMessage(text, fileIds, clientMsgId, list, createdAt) {
   });
   renderMessages(list);
   try {
-    const res = await api("/api/messages", {
+    const res = await api("api/messages", {
       method: "POST",
       body: { client_msg_id: clientMsgId, text: text, file_ids: fileIds },
     });
     if (res.ok) {
       const data = await res.json();
       messages.delete(pendingId);
-      // Render now instead of waiting for the server echo through sync.
-      messages.set(data.id, {
+      // Render now instead of waiting for the server echo; if the stream
+      // already delivered it (with a reaction, say), keep that copy.
+      if (!messages.has(data.id)) messages.set(data.id, {
         id: data.id,
         direction: "in",
         body: text,
@@ -419,19 +440,20 @@ async function postMessage(text, fileIds, clientMsgId, list, createdAt) {
       });
       renderMessages(list);
     } else {
-      markFailed(pendingId);
+      markFailed(pendingId, list);
     }
   } catch {
-    markFailed(pendingId);
+    markFailed(pendingId, list);
   }
 }
 
-function markFailed(pendingId) {
+function markFailed(pendingId, list) {
   const pending = messages.get(pendingId);
   if (pending) {
     pending.pending = false;
     pending.failed = true;
   }
+  renderMessages(list);
 }
 
 function b64urlToBytes(s) {
@@ -473,12 +495,12 @@ async function enableNotifications(errorTarget) {
   }
   try {
     const registration = await navigator.serviceWorker.ready;
-    const me = await (await api("/api/me")).json();
+    const me = await (await api("api/me")).json();
     const subscription = await registration.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: b64urlToBytes(me.vapid_public_key),
     });
-    await api("/api/push/subscription", {
+    await api("api/push/subscription", {
       method: "POST",
       body: subscription.toJSON(),
     });
@@ -518,7 +540,9 @@ function renderChat() {
       } catch {
         // No service worker ready yet: offer the button anyway.
       }
-      if (Notification.permission === "granted" && subscribed) return;
+      const granted =
+        typeof Notification !== "undefined" && Notification.permission === "granted";
+      if (granted && subscribed) return;
       if (!menu) return; // the menu was closed while checking
       const enable = el("button", null, STRINGS.enableNotifications);
       enable.addEventListener("click", () => {
@@ -534,7 +558,7 @@ function renderChat() {
       menu = null;
       stopStream();
       try {
-        await api("/api/logout", { method: "POST" });
+        await api("api/logout", { method: "POST" });
       } catch {
         // Even if the revoke call fails, local sign-out must succeed.
       }
@@ -579,7 +603,7 @@ function renderChat() {
     if (files && files.length) {
       try {
         for (const file of files) {
-          const res = await api("/api/uploads", {
+          const res = await api("api/uploads", {
             method: "POST",
             headers: {
               "Content-Type": file.type || "application/octet-stream",
@@ -702,12 +726,20 @@ function renderChat() {
     startStream(list);
   })();
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && streamStopped && token) {
-      startStream(list);
-    }
-  });
+  chatList = list;
 }
+
+/** The current chat's message list, for the visibility handler below. */
+let chatList = null;
+
+// Coming back to the app (unlocking the phone, switching back): the stream
+// may have died silently while hidden, so reopen it now rather than waiting
+// for the watchdog. It resumes from the last seq, so nothing is missed.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !token || !chatList) return;
+  stopStream();
+  startStream(chatList);
+});
 
 function startChat() {
   messages.clear();
@@ -718,7 +750,7 @@ function startChat() {
 // ── boot ─────────────────────────────────────────────────────────
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 
 if (token) startChat();

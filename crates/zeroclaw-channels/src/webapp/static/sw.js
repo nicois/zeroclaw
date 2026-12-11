@@ -5,8 +5,14 @@
 // the `push` handler at the bottom of this file.
 
 
-const CACHE_NAME = "chat-shell-v1";
-const SHELL = ["/", "/app.js", "/style.css", "/icon.png", "/manifest.webmanifest"];
+const CACHE_NAME = "chat-shell";
+
+// The app may live under a reverse-proxy prefix (/nick/), so every path is
+// taken relative to this worker's scope.
+const BASE = new URL(self.registration.scope).pathname;
+const SHELL = ["", "app.js", "style.css", "icon.png", "manifest.webmanifest"].map(
+  (name) => BASE + name
+);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -26,13 +32,30 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Stale-while-revalidate: open instantly from the cache, and refresh the
+// cache in the background, so an upgraded zeroclaw reaches the phone on the
+// next launch instead of never.
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/")) return; // network only
+  if (url.pathname.startsWith(BASE + "api/")) return; // network only
   if (event.request.method !== "GET") return;
   if (!SHELL.includes(url.pathname)) return;
   event.respondWith(
-    caches.match(url.pathname).then((hit) => hit || fetch(event.request))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(url.pathname).then((hit) => {
+        const refresh = fetch(event.request)
+          .then((res) => {
+            if (res.ok) cache.put(url.pathname, res.clone());
+            return res;
+          })
+          .catch(() => hit);
+        if (hit) {
+          event.waitUntil(refresh);
+          return hit;
+        }
+        return refresh;
+      })
+    )
   );
 });
 
@@ -48,7 +71,7 @@ self.addEventListener("push", (event) => {
       body: data.body || "",
       tag: data.tag || "webapp",
       renotify: true,
-      icon: "/icon.png",
+      icon: BASE + "icon.png",
       data: { seq: data.seq },
     })
   );
@@ -63,7 +86,7 @@ self.addEventListener("notificationclick", (event) => {
         for (const client of clientList) {
           if ("focus" in client) return client.focus();
         }
-        return self.clients.openWindow("/");
+        return self.clients.openWindow(BASE);
       })
   );
 });

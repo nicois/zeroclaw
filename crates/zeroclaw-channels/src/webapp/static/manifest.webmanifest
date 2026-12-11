@@ -1,14 +1,14 @@
 {
   "name": "Chat",
   "short_name": "Chat",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": ".",
+  "scope": ".",
   "display": "standalone",
   "background_color": "#111418",
   "theme_color": "#111418",
   "icons": [
     {
-      "src": "/icon.png",
+      "src": "icon.png",
       "sizes": "256x256",
       "type": "image/png",
       "purpose": "any"

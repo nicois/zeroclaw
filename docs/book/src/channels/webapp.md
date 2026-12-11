@@ -27,8 +27,9 @@ someone from the group locks them out immediately, even with a paired device.
   Let's Encrypt via DNS-01), readable by the ZeroClaw user. Plain HTTP is
   allowed only on a loopback `listen_addr`, such as when a reverse proxy runs
   on the same host.
-- Reachability: the phone must be able to reach `listen_addr` — for example by
-  joining the same WireGuard network, or through your reverse proxy.
+- Reachability: the phone must be able to reach the app, either directly at
+  `listen_addr` (for example over WireGuard) or through a reverse proxy (see
+  [Behind a reverse proxy](#behind-a-reverse-proxy)).
 
 Certificates are reloaded automatically when their files change on disk, so
 renewals copied to the host take effect without a restart.
@@ -54,6 +55,47 @@ tls_key_path = "/home/zeroclaw/.zeroclaw/tls/privkey.pem"
 channel = "webapp.home"
 external_peers = ["nick"]
 ```
+
+## Behind a reverse proxy
+
+The app uses only relative URLs, so a reverse proxy can serve it under a path
+prefix, with `public_url` set to the full prefixed URL (for example
+`https://example.net/nick/`). The proxy must strip the prefix before passing
+requests on, and must not buffer the live-update stream. The channel sends
+`X-Accel-Buffering: no` on that stream for nginx; other proxies need their
+equivalent setting.
+
+Keep the hop from the proxy to the channel on TLS: give the channel a
+self-signed certificate and tell the proxy to trust exactly that certificate.
+For example, on the ZeroClaw host:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -days 3650 -subj /CN=zeroclaw-webapp -addext subjectAltName=DNS:zeroclaw-webapp \
+  -keyout privkey.pem -out fullchain.pem
+```
+
+Then copy `fullchain.pem` to the proxy, and in nginx:
+
+```nginx
+location /nick/ {
+    proxy_pass https://10.100.10.20:8095/;   # trailing slash strips /nick/
+    proxy_ssl_trusted_certificate /etc/nginx/zeroclaw-webapp-nick.pem;
+    proxy_ssl_verify on;
+    proxy_ssl_name zeroclaw-webapp;
+    proxy_ssl_server_name on;
+    proxy_http_version 1.1;
+    proxy_read_timeout 1h;      # the live-update stream stays open
+    client_max_body_size 25m;   # match max_upload_bytes
+}
+```
+
+nginx redirects `/nick` to `/nick/` itself. The app must be opened with the
+trailing slash so its relative URLs resolve under the prefix.
+
+Behind a proxy, every client appears to come from the proxy's address, so the
+pairing rate limit (10 failed attempts per 10 minutes) applies to all clients
+together rather than per client.
 
 ## Pair a device
 
@@ -90,8 +132,9 @@ characters of a reply in the notification instead.
 
 ## Privacy notes
 
-- Messages travel directly over TLS between phone and host; the host is the
-  only intermediary.
+- Messages travel over TLS between phone and host. Without a reverse proxy
+  the host is the only party that sees them; with one, the proxy terminates
+  TLS and sees them too, so run it somewhere you control.
 - Push subscriptions are stored per device; revoking a device deletes its
   subscription.
 - Message history lives in a SQLite file under the data directory

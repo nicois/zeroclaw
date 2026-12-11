@@ -34,6 +34,10 @@ use zeroclaw_config::schema::WebAppConfig;
 /// How often the retention sweep reruns after startup.
 const RETENTION_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
+/// Per-request limits for Web Push delivery.
+const PUSH_TIMEOUT_SECS: u64 = 15;
+const PUSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+
 /// Longest reaction emoji accepted (bytes, not chars).
 const MAX_REACTION_BYTES: usize = 16;
 
@@ -207,7 +211,7 @@ pub struct WebAppChannel {
     notify: Arc<Notify>,
     /// Devices with an open `/api/stream` in this process; Web Push skips
     /// them (design §6.6 step 5). Shared with the router's AppState.
-    connected: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    connected: http::ConnectedDevices,
     notification_title: String,
     notification_preview: bool,
     /// Owning agent's workspace: uploads and outbound marker copies land in
@@ -235,7 +239,7 @@ impl WebAppChannel {
             data_dir,
             peer_resolver,
             notify: Arc::new(Notify::new()),
-            connected: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            connected: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             notification_title: config.notification_title.clone(),
             notification_preview: config.notification_preview,
             workspace: None,
@@ -294,12 +298,6 @@ impl WebAppChannel {
         }
         let url = url::Url::parse(&self.public_url)
             .with_context(|| format!("webapp.{}: invalid public_url", self.alias))?;
-        if !url.path().is_empty() && url.path() != "/" {
-            bail!(
-                "webapp.{alias}: public_url must not carry a path other than /",
-                alias = self.alias
-            );
-        }
         if !loopback && url.scheme() != "https" {
             bail!(
                 "webapp.{alias}: public_url must use https unless listen_addr is loopback",
@@ -518,7 +516,12 @@ impl WebAppChannel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let client = zeroclaw_config::schema::build_runtime_proxy_client("channel.webapp");
+        // Bounded: send() awaits this, and the reply is already stored.
+        let client = zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+            "channel.webapp",
+            PUSH_TIMEOUT_SECS,
+            PUSH_CONNECT_TIMEOUT_SECS,
+        );
         let body = if self.notification_preview {
             preview_text(content)
         } else {
@@ -531,7 +534,7 @@ impl WebAppChannel {
             "tag": format!("webapp-{}", self.alias),
         });
         for sub in &subs {
-            if connected.contains(&sub.device_id) {
+            if connected.contains_key(&sub.device_id) {
                 continue;
             }
             // The endpoint URL is a capability: log its host only.
@@ -846,10 +849,20 @@ mod tests {
     }
 
     #[test]
-    fn public_url_with_path_is_refused() {
-        let ch = channel("127.0.0.1:8095", "http://127.0.0.1:8095/chat");
+    fn public_url_may_carry_a_reverse_proxy_prefix() {
+        // A proxy serving the app under /nick/ strips the prefix before it
+        // reaches the listener; the PWA uses relative URLs throughout.
+        let ch = channel("127.0.0.1:8095", "http://127.0.0.1:8095/nick/");
+        assert!(ch.validate().is_ok());
+    }
+
+    #[test]
+    fn missing_public_url_is_refused() {
+        // `public_url` defaults to empty so a half-written block cannot stop
+        // the whole config from loading; the channel itself refuses to start.
+        let ch = channel("127.0.0.1:8095", "");
         let err = format!("{:#}", ch.validate().unwrap_err());
-        assert!(err.contains("must not carry a path"), "{err}");
+        assert!(err.contains("invalid public_url"), "{err}");
     }
 
     #[test]

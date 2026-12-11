@@ -21,6 +21,10 @@ const CERT_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Back off after a failed `accept()` instead of hot-spinning.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
+/// A client that has not finished the TLS handshake by then is dropped, so
+/// half-open connections cannot pile up.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Grace period for in-flight connections after cancellation; SSE streams
 /// end on the same token, so this only bounds straggler requests.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
@@ -221,9 +225,12 @@ fn spawn_connection<S>(
     match tls_acceptor {
         Some(acceptor) => {
             zeroclaw_spawn::spawn!(async move {
-                let tls_stream = match acceptor.accept(tcp_stream).await {
-                    Ok(stream) => stream,
-                    Err(err) => {
+                let accepted =
+                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
+                let tls_stream = match accepted {
+                    Ok(Ok(stream)) => stream,
+                    Err(_) => return, // handshake timed out
+                    Ok(Err(err)) => {
                         ::zeroclaw_log::record!(
                             DEBUG,
                             ::zeroclaw_log::Event::new(

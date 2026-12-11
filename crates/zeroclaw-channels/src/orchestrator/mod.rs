@@ -18315,7 +18315,8 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("webapp", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = WebAppChannel::new(alias, wa, config.data_dir.clone(), peer_resolver);
+            let ch = WebAppChannel::new(alias, wa, config.data_dir.clone(), peer_resolver)
+                .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-webapp"))]

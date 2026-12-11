@@ -3,7 +3,7 @@
 //! Every `/api/*` response is JSON; error bodies are `{"error": "<key>"}`.
 //! Security headers ride on every response. Message text is never logged.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ pub struct AppState {
     pub notify: Arc<Notify>,
     /// Devices with an open `/api/stream` in this process; Web Push skips
     /// them. Empty for one-shot instances.
-    pub connected: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub connected: ConnectedDevices,
     pub pair_limiter: Arc<pairing::PairRateLimiter>,
     /// Where `/api/uploads` writes: the owning agent's workspace.
     pub workspace: PathBuf,
@@ -290,7 +290,8 @@ async fn post_pair(
     if !state.pair_limiter.allows(ip) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
-    let code = body.code.trim();
+    // Codes are issued in upper case; accept them however they were typed.
+    let code = body.code.trim().to_ascii_uppercase();
     let user = {
         let store = state.store.lock().await;
         match store.redeem_pair_code(&pairing::sha256(code.as_bytes()), store::now_millis()) {
@@ -695,18 +696,63 @@ async fn get_stream(
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let driver_state = state.clone();
     let driver_user = auth.user.clone();
-    // The driver ends when the response stream is dropped (client gone) or
-    // when its sends start failing.
+    // Counted while the driver runs, so Web Push skips a device whose app is
+    // open; the guard uncounts it however the driver ends.
+    let open = OpenStream::register(&state.connected, &auth.device_id);
+    // The driver ends as soon as the response stream is dropped (client
+    // gone), even while idle.
     zeroclaw_spawn::spawn!(async move {
+        let _open = open;
         sse_driver(driver_state, driver_user, after, event_tx).await;
     });
-    Sse::new(EventStream { rx: event_rx })
+    let mut response = Sse::new(EventStream { rx: event_rx })
         .keep_alive(
             KeepAlive::default()
                 .interval(std::time::Duration::from_secs(SSE_PING_INTERVAL_SECS))
                 .text("ping"),
         )
-        .into_response()
+        .into_response();
+    // nginx buffers proxied responses by default, which would hold events
+    // back until the buffer fills; this header turns that off per response.
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    response
+}
+
+/// Device id -> number of `/api/stream` connections open in this process.
+pub type ConnectedDevices = Arc<std::sync::Mutex<HashMap<String, usize>>>;
+
+/// One open stream's entry in [`ConnectedDevices`]; dropping it uncounts it.
+struct OpenStream {
+    connected: ConnectedDevices,
+    device_id: String,
+}
+
+impl OpenStream {
+    fn register(connected: &ConnectedDevices, device_id: &str) -> Self {
+        *connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(device_id.to_string())
+            .or_insert(0) += 1;
+        Self {
+            connected: Arc::clone(connected),
+            device_id: device_id.to_string(),
+        }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        let mut connected = self.connected.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = connected.get_mut(&self.device_id) {
+            *count -= 1;
+            if *count == 0 {
+                connected.remove(&self.device_id);
+            }
+        }
+    }
 }
 
 /// Feed one open stream: deliver everything newer than `after`, then wake on
@@ -725,6 +771,7 @@ async fn sse_driver(state: AppState, user: String, mut after: i64, event_tx: mps
                 tokio::select! {
                     _ = ticker.tick() => {}
                     _ = state.notify.notified() => {}
+                    () = event_tx.closed() => return, // client gone
                 }
             }
             Ok(events) => {
@@ -771,21 +818,12 @@ impl Unpin for EventStream {}
 // ── logout ───────────────────────────────────────────────────────
 
 async fn post_logout(State(state): State<AppState>, auth: AuthDevice) -> Response {
-    let revoked = {
-        let store = state.store.lock().await;
-        match store.revoke_device(&auth.device_id) {
-            Ok(revoked) => revoked,
-            Err(err) => {
-                log_server_error(&err.context("webapp: logout revoke failed"), "logout");
-                return internal();
-            }
-        }
-    };
-    if revoked {
-        // The device may still hold an open stream; drop it from the
-        // connected set so pushes stop being suppressed for it.
-        let mut connected = state.connected.lock().unwrap_or_else(|e| e.into_inner());
-        connected.remove(&auth.device_id);
+    // Revoking also drops the device's push subscription. A stream it still
+    // holds ends at its next request: every request re-checks the token.
+    let store = state.store.lock().await;
+    if let Err(err) = store.revoke_device(&auth.device_id) {
+        log_server_error(&err.context("webapp: logout revoke failed"), "logout");
+        return internal();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -863,6 +901,7 @@ mod tests {
         db_path: std::path::PathBuf,
         workspace: std::path::PathBuf,
         peers: Arc<std::sync::Mutex<Vec<String>>>,
+        connected: ConnectedDevices,
         rx: Option<mpsc::Receiver<ChannelMessage>>,
         _dir: TempDir,
         cancel: CancellationToken,
@@ -901,6 +940,7 @@ mod tests {
         let workspace = dir.path().join("ws");
         let (tx, rx) = mpsc::channel(16);
         let peers = Arc::new(std::sync::Mutex::new(peers));
+        let connected: ConnectedDevices = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let state = AppState {
             alias: "test".to_string(),
             store: Arc::new(Mutex::new(
@@ -914,7 +954,7 @@ mod tests {
             public_url: "http://127.0.0.1".to_string(),
             app_dir: None,
             notify: Arc::new(Notify::new()),
-            connected: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            connected: Arc::clone(&connected),
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
             workspace: workspace.clone(),
             // Small enough for the oversize test, big enough for the rest.
@@ -934,6 +974,7 @@ mod tests {
             base,
             db_path,
             peers,
+            connected,
             rx: Some(rx),
             workspace,
             _dir: dir,
@@ -1236,6 +1277,67 @@ mod tests {
         })
         .await;
         assert!(delivered.is_ok(), "event not delivered within 2 s");
+    }
+
+    /// Web Push skips a device only while its stream is open: the device is
+    /// counted when the stream opens and uncounted once the client leaves,
+    /// even if nothing was ever sent on the stream.
+    #[tokio::test]
+    async fn open_stream_counts_its_device_until_the_client_leaves() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let device_id = srv.store().list_devices().expect("devices")[0].id.clone();
+        let connected = |srv: &TestServer| {
+            srv.connected
+                .lock()
+                .expect("connected lock")
+                .contains_key(&device_id)
+        };
+
+        let res = reqwest::Client::new()
+            .get(srv.url("/api/stream?after=0"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("stream");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no"),
+            "nginx must not buffer the stream"
+        );
+        assert!(connected(&srv), "open stream counts its device");
+
+        drop(res);
+        let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+            while connected(&srv) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(cleared.is_ok(), "idle stream ended after the client left");
+    }
+
+    #[tokio::test]
+    async fn pairing_codes_are_accepted_in_any_case() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let code = pairing::generate_code().expect("code");
+        srv.store()
+            .insert_pair_code(
+                &pairing::sha256(code.as_bytes()),
+                "alex",
+                store::now_millis() + 60_000,
+            )
+            .expect("insert code");
+        let res = reqwest::Client::new()
+            .post(srv.url("/api/pair"))
+            .json(&serde_json::json!({"code": format!(" {} ", code.to_lowercase())}))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     /// Upload a file, read it back, and verify the on-disk copy is private.
