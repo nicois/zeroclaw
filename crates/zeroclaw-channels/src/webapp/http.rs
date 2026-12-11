@@ -1,0 +1,974 @@
+//! axum router, handlers, auth extractor and SSE for the webapp channel.
+//!
+//! Every `/api/*` response is JSON; error bodies are `{"error": "<key>"}`.
+//! Security headers ride on every response. Message text is never logged.
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axum::extract::connect_info::ConnectInfo;
+use axum::extract::{FromRequestParts, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, KeepAlive};
+use axum::response::{IntoResponse, Response, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::Stream;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use zeroclaw_api::channel::ChannelMessage;
+
+use crate::webapp::{pairing, static_asset, store};
+
+/// Maximum inbound text length, in characters.
+const MAX_TEXT_CHARS: usize = 16_000;
+
+/// Upper bound on the app-supplied idempotency key.
+const MAX_CLIENT_MSG_ID_LEN: usize = 128;
+
+/// JSON request bodies beyond this are rejected (uploads get their own,
+/// larger limit).
+const JSON_BODY_LIMIT: usize = 64 * 1024;
+
+/// `last_seen_at` is refreshed at most this often per device.
+const LAST_SEEN_THROTTLE_MILLIS: i64 = 60_000;
+
+/// SSE heartbeat comment interval.
+const SSE_PING_INTERVAL_SECS: u64 = 25;
+
+/// Everything the HTTP layer shares: the store, the orchestrator channel,
+/// and the live-update machinery.
+#[derive(Clone)]
+pub struct AppState {
+    pub alias: String,
+    pub store: Arc<Mutex<store::Store>>,
+    /// Orchestrator receiver. Present for the daemon's listener; one-shot
+    /// instances build no router, so nothing sends through a `None` here.
+    pub tx: Option<mpsc::Sender<ChannelMessage>>,
+    pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    pub public_url: String,
+    pub app_dir: Option<PathBuf>,
+    /// Woken whenever this process writes rows, so open streams update
+    /// without waiting for the poll tick.
+    pub notify: Arc<Notify>,
+    /// Devices with an open `/api/stream` in this process; Web Push skips
+    /// them. Empty for one-shot instances.
+    pub connected: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub pair_limiter: Arc<pairing::PairRateLimiter>,
+}
+
+/// Build the full router. `serve.rs` serves it with connect-info so the
+/// pairing rate limiter sees real client addresses.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(get_index))
+        .route("/app.js", get(get_app_js))
+        .route("/style.css", get(get_style_css))
+        .route("/sw.js", get(get_sw_js))
+        .route("/manifest.webmanifest", get(get_manifest))
+        .route("/icon.png", get(get_icon))
+        .route("/api/pair", post(post_pair))
+        .route("/api/me", get(get_me))
+        .route("/api/messages", post(post_messages))
+        .route("/api/sync", get(get_sync))
+        .route("/api/stream", get(get_stream))
+        .route("/api/logout", post(post_logout))
+        .fallback(not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
+        .layer(axum::middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+// ── error responses ──────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct ApiError {
+    error: &'static str,
+}
+
+fn api_error(status: StatusCode, key: &'static str) -> Response {
+    (status, Json(ApiError { error: key })).into_response()
+}
+
+fn unauthorized() -> Response {
+    api_error(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+fn internal() -> Response {
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+fn log_server_error(err: &anyhow::Error, what: &str) {
+    ::zeroclaw_log::record!(
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{err:#}")), "what": what})),
+        "webapp: request failed"
+    );
+}
+
+// ── security headers ─────────────────────────────────────────────
+
+const CSP: &str = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; \
+connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    if is_api {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    res
+}
+
+// ── auth extractor ───────────────────────────────────────────────
+
+/// An authenticated, still-allowed device. Constructed from
+/// `Authorization: Bearer <token>`; the token is looked up by SHA-256 and
+/// the device's user is re-checked against the peer allowlist **at request
+/// time**, so removing someone from `peer_groups` locks them out immediately.
+pub struct AuthDevice {
+    pub device_id: String,
+    pub user: String,
+}
+
+impl FromRequestParts<AppState> for AuthDevice {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        async move {
+            let bearer = parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
+            let Some(bearer) = bearer else {
+                return Err(unauthorized());
+            };
+            let token_sha = pairing::token_sha256(bearer);
+            let device = {
+                let store = state.store.lock().await;
+                match store.active_device_by_token(&token_sha) {
+                    Ok(device) => device,
+                    Err(err) => {
+                        log_server_error(&err.context("webapp: device lookup failed"), "auth");
+                        return Err(internal());
+                    }
+                }
+            };
+            let Some(device) = device else {
+                return Err(unauthorized());
+            };
+            let peers = (state.peer_resolver)();
+            if !crate::allowlist::is_user_allowed(
+                &peers,
+                &device.user,
+                crate::allowlist::Match::Sensitive,
+            ) {
+                return Err(unauthorized());
+            }
+            // Refresh `last_seen_at` at most once per minute per device.
+            let now = store::now_millis();
+            let stale = device
+                .last_seen_at
+                .map_or(true, |seen| now - seen >= LAST_SEEN_THROTTLE_MILLIS);
+            if stale {
+                let store = state.store.lock().await;
+                if let Err(err) = store.touch_device_last_seen(&device.id, now) {
+                    log_server_error(&err.context("webapp: last_seen touch failed"), "auth");
+                }
+            }
+            Ok(AuthDevice {
+                device_id: device.id,
+                user: device.user,
+            })
+        }
+    }
+}
+
+// ── static PWA files ─────────────────────────────────────────────
+
+async fn static_response(state: &AppState, name: &str) -> Response {
+    match static_asset(state.app_dir.as_deref(), name) {
+        Some(response) => response,
+        None => not_found().await,
+    }
+}
+
+async fn get_index(State(state): State<AppState>) -> Response {
+    static_response(&state, "index.html").await
+}
+
+async fn get_app_js(State(state): State<AppState>) -> Response {
+    static_response(&state, "app.js").await
+}
+
+async fn get_style_css(State(state): State<AppState>) -> Response {
+    static_response(&state, "style.css").await
+}
+
+async fn get_sw_js(State(state): State<AppState>) -> Response {
+    static_response(&state, "sw.js").await
+}
+
+async fn get_manifest(State(state): State<AppState>) -> Response {
+    static_response(&state, "manifest.webmanifest").await
+}
+
+async fn get_icon(State(state): State<AppState>) -> Response {
+    static_response(&state, "icon.png").await
+}
+
+async fn not_found() -> Response {
+    api_error(StatusCode::NOT_FOUND, "not_found")
+}
+
+// ── pairing ──────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+    #[serde(default)]
+    device_name: String,
+}
+
+#[derive(Serialize)]
+struct PairResponse {
+    token: String,
+    device_id: String,
+    user: String,
+}
+
+/// Default device name when the form sent none.
+const DEFAULT_DEVICE_NAME: &str = "device";
+
+async fn post_pair(
+    State(state): State<AppState>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    Json(body): Json<PairRequest>,
+) -> Response {
+    let ip = client.ip();
+    if !state.pair_limiter.allows(ip) {
+        return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
+    let code = body.code.trim();
+    let user = {
+        let store = state.store.lock().await;
+        match store.redeem_pair_code(&pairing::sha256(code.as_bytes()), store::now_millis()) {
+            Ok(user) => user,
+            Err(err) => {
+                log_server_error(&err.context("webapp: pair redemption failed"), "pair");
+                return internal();
+            }
+        }
+    };
+    let Some(user) = user else {
+        state.pair_limiter.record_failure(ip);
+        return api_error(StatusCode::BAD_REQUEST, "bad_code");
+    };
+    let name = sanitize_device_name(&body.device_name);
+    let token = match pairing::new_device_token() {
+        Ok(token) => token,
+        Err(err) => {
+            log_server_error(&err.context("webapp: token generation failed"), "pair");
+            return internal();
+        }
+    };
+    let device_id = {
+        let store = state.store.lock().await;
+        match store.create_device(&user, &name, &pairing::token_sha256(&token)) {
+            Ok(id) => id,
+            Err(err) => {
+                log_server_error(&err.context("webapp: device insert failed"), "pair");
+                return internal();
+            }
+        }
+    };
+    state.pair_limiter.record_success(ip);
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        &format!(
+            "webapp.{alias}: device paired for user '{user}'",
+            alias = state.alias
+        )
+    );
+    Json(PairResponse {
+        token,
+        device_id,
+        user,
+    })
+    .into_response()
+}
+
+/// Device names come from the pairing form: trimmed, capped at 64 chars on a
+/// char boundary, with a fallback for empty input.
+fn sanitize_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_DEVICE_NAME.to_string();
+    }
+    trimmed.chars().take(64).collect()
+}
+
+// ── identity ─────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct MeResponse {
+    user: String,
+    device_id: String,
+}
+
+async fn get_me(auth: AuthDevice) -> Json<MeResponse> {
+    Json(MeResponse {
+        user: auth.user,
+        device_id: auth.device_id,
+    })
+}
+
+// ── messages ─────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PostMessagesRequest {
+    client_msg_id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct MessageIdResponse {
+    id: i64,
+}
+
+async fn post_messages(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Json(body): Json<PostMessagesRequest>,
+) -> Response {
+    let client_msg_id = body.client_msg_id.trim();
+    if client_msg_id.is_empty() || client_msg_id.len() > MAX_CLIENT_MSG_ID_LEN {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if body.text.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if body.text.chars().count() > MAX_TEXT_CHARS {
+        return api_error(StatusCode::BAD_REQUEST, "message_too_long");
+    }
+    let (id, created) = {
+        let mut store = state.store.lock().await;
+        match store.insert_inbound_message(&auth.user, &body.text, client_msg_id, "[]") {
+            Ok(result) => result,
+            Err(err) => {
+                log_server_error(&err.context("webapp: inbound insert failed"), "messages");
+                return internal();
+            }
+        }
+    };
+    state.notify.notify_waiters();
+    if !created {
+        // Idempotent replay: the row exists, and the agent must not see the
+        // message twice.
+        return Json(MessageIdResponse { id }).into_response();
+    }
+    let Some(tx) = state.tx.clone() else {
+        // No orchestrator attached: the message is stored for history but
+        // cannot be delivered.
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    let msg = ChannelMessage {
+        id: id.to_string(),
+        sender: auth.user.clone(),
+        platform_sender_id: Some(auth.user.clone()),
+        reply_target: auth.user.clone(),
+        content: body.text.clone(),
+        channel: "webapp".to_string(),
+        channel_alias: Some(state.alias.clone()),
+        timestamp: u64::try_from(store::now_millis() / 1000).unwrap_or(0),
+        attachments: vec![],
+        ..Default::default()
+    };
+    if tx.send(msg).await.is_err() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    }
+    Json(MessageIdResponse { id }).into_response()
+}
+
+// ── sync ─────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+}
+
+const SYNC_DEFAULT_LIMIT: i64 = 200;
+const SYNC_MAX_LIMIT: i64 = 500;
+
+async fn get_sync(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Query(q): Query<SyncQuery>,
+) -> Response {
+    let after = q.after.unwrap_or(0);
+    let limit = q
+        .limit
+        .unwrap_or(SYNC_DEFAULT_LIMIT)
+        .clamp(1, SYNC_MAX_LIMIT);
+    let fetched = {
+        let store = state.store.lock().await;
+        store
+            .sync_events(&auth.user, after, limit)
+            .and_then(|events| Ok((events, store.latest_seq(&auth.user)?)))
+    };
+    let (events, latest) = match fetched {
+        Ok(value) => value,
+        Err(err) => {
+            log_server_error(&err.context("webapp: sync failed"), "sync");
+            return internal();
+        }
+    };
+    let payload: Vec<serde_json::Value> = events.iter().map(sync_event_json).collect();
+    Json(serde_json::json!({ "events": payload, "latest": latest })).into_response()
+}
+
+/// One sync/SSE event object: the event envelope plus its message.
+fn sync_event_json(event: &store::SyncEvent) -> serde_json::Value {
+    let attachments: serde_json::Value =
+        serde_json::from_str(&event.attachments).unwrap_or_else(|_| serde_json::json!([]));
+    serde_json::json!({
+        "seq": event.seq,
+        "kind": event.kind,
+        "message": {
+            "id": event.message_id,
+            "direction": event.direction,
+            "body": event.body,
+            "attachments": attachments,
+            "reaction": event.reaction,
+            "created_at": event.created_at,
+        },
+    })
+}
+
+// ── SSE stream ───────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    after: Option<i64>,
+}
+
+async fn get_stream(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let after = q.after.unwrap_or(0);
+    let (event_tx, event_rx) = mpsc::channel::<Event>(64);
+    let driver_state = state.clone();
+    let driver_user = auth.user.clone();
+    // The driver ends when the response stream is dropped (client gone) or
+    // when its sends start failing.
+    zeroclaw_spawn::spawn!(async move {
+        sse_driver(driver_state, driver_user, after, event_tx).await;
+    });
+    Sse::new(EventStream { rx: event_rx })
+        .keep_alive(
+            KeepAlive::default()
+                .interval(std::time::Duration::from_secs(SSE_PING_INTERVAL_SECS))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+/// Feed one open stream: deliver everything newer than `after`, then wake on
+/// in-process writes or the 1 s poll tick — the tick is what notices rows
+/// written by another process (`zeroclaw channel send` from a script).
+async fn sse_driver(state: AppState, user: String, mut after: i64, event_tx: mpsc::Sender<Event>) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        let batch = {
+            let store = state.store.lock().await;
+            store.sync_events(&user, after, SYNC_MAX_LIMIT)
+        };
+        match batch {
+            Ok(events) if events.is_empty() => {
+                // Nothing yet: wait for a wake or the next tick.
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = state.notify.notified() => {}
+                }
+            }
+            Ok(events) => {
+                for event in events {
+                    after = event.seq;
+                    let payload = serde_json::to_string(&sync_event_json(&event))
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let sse = Event::default().id(event.seq.to_string()).data(payload);
+                    if event_tx.send(sse).await.is_err() {
+                        return; // client gone
+                    }
+                }
+            }
+            Err(err) => {
+                log_server_error(&err.context("webapp: stream poll failed"), "stream");
+                return;
+            }
+        }
+    }
+}
+
+/// A [`Stream`] over an mpsc receiver of SSE events. Hand-rolled so the
+/// channel needs no stream-adapter dependency.
+struct EventStream {
+    rx: mpsc::Receiver<Event>,
+}
+
+impl Stream for EventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // EventStream is Unpin (mpsc::Receiver is Unpin), so get_mut is safe.
+        let this = self.get_mut();
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(event))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Unpin for EventStream {}
+
+// ── logout ───────────────────────────────────────────────────────
+
+async fn post_logout(State(state): State<AppState>, auth: AuthDevice) -> Response {
+    let revoked = {
+        let store = state.store.lock().await;
+        match store.revoke_device(&auth.device_id) {
+            Ok(revoked) => revoked,
+            Err(err) => {
+                log_server_error(&err.context("webapp: logout revoke failed"), "logout");
+                return internal();
+            }
+        }
+    };
+    if revoked {
+        // The device may still hold an open stream; drop it from the
+        // connected set so pushes stop being suppressed for it.
+        let mut connected = state.connected.lock().unwrap_or_else(|e| e.into_inner());
+        connected.remove(&auth.device_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    /// A running server on an ephemeral loopback port, plus the handles the
+    /// tests need to seed state and observe forwarded messages.
+    struct TestServer {
+        base: String,
+        db_path: std::path::PathBuf,
+        peers: Arc<std::sync::Mutex<Vec<String>>>,
+        rx: Option<mpsc::Receiver<ChannelMessage>>,
+        _dir: TempDir,
+        cancel: CancellationToken,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl TestServer {
+        /// A fresh store handle on the same database — the way another
+        /// process would touch it.
+        fn store(&self) -> store::Store {
+            store::Store::open(&self.db_path).expect("store opens")
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{}", self.base, path)
+        }
+
+        /// Pair a device directly through the store; returns its token.
+        fn seed_device(&self, user: &str) -> String {
+            let token = pairing::new_device_token().expect("token");
+            let s = self.store();
+            s.create_device(user, "test device", &pairing::token_sha256(&token))
+                .expect("device created");
+            token
+        }
+    }
+
+    async fn spawn_server(peers: Vec<String>) -> TestServer {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = store::Store::db_path(dir.path(), "test");
+        let (tx, rx) = mpsc::channel(16);
+        let peers = Arc::new(std::sync::Mutex::new(peers));
+        let state = AppState {
+            alias: "test".to_string(),
+            store: Arc::new(Mutex::new(
+                store::Store::open(&db_path).expect("store opens"),
+            )),
+            tx: Some(tx),
+            peer_resolver: {
+                let peers = Arc::clone(&peers);
+                Arc::new(move || peers.lock().expect("peers lock").clone())
+            },
+            public_url: "http://127.0.0.1".to_string(),
+            app_dir: None,
+            notify: Arc::new(Notify::new()),
+            connected: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
+        };
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        zeroclaw_spawn::spawn!(async move {
+            crate::webapp::serve::serve(listener, router, None, task_cancel)
+                .await
+                .ok();
+        });
+        TestServer {
+            base,
+            db_path,
+            peers,
+            rx: Some(rx),
+            _dir: dir,
+            cancel,
+        }
+    }
+
+    fn assert_security_headers(res: &reqwest::Response) {
+        let headers = res.headers();
+        let csp = headers
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header")
+            .to_str()
+            .expect("CSP utf8");
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        // Same-origin only: no CORS headers anywhere.
+        assert!(headers.get("access-control-allow-origin").is_none());
+        assert!(headers.get("access-control-allow-credentials").is_none());
+    }
+
+    #[tokio::test]
+    async fn protected_routes_reject_missing_token() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let client = reqwest::Client::new();
+        for route in ["/api/me", "/api/sync", "/api/stream"] {
+            let res = client.get(srv.url(route)).send().await.expect("get");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
+            let body: serde_json::Value = res.json().await.expect("json");
+            assert_eq!(body["error"], "unauthorized", "{route}");
+        }
+        for route in ["/api/messages", "/api/logout"] {
+            let res = client
+                .post(srv.url(route))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .expect("post");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_token_is_rejected() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        {
+            let s = srv.store();
+            let devices = s.list_devices().expect("list");
+            s.revoke_device(&devices[0].id).expect("revoke");
+        }
+        let res = reqwest::Client::new()
+            .get(srv.url("/api/me"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn removing_user_from_peers_locks_out_immediately() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("bob");
+        let client = reqwest::Client::new();
+        let res = client
+            .get(srv.url("/api/me"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Adding bob to the allowlist takes effect on the next request —
+        // no restart, no cache.
+        srv.peers.lock().expect("peers").push("bob".to_string());
+        let res = client
+            .get(srv.url("/api/me"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["user"], "bob");
+    }
+
+    #[tokio::test]
+    async fn pair_flow_issues_a_working_token() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let code = pairing::generate_code().expect("code");
+        {
+            let s = srv.store();
+            s.insert_pair_code(
+                &pairing::sha256(code.as_bytes()),
+                "alex",
+                store::now_millis() + 60_000,
+            )
+            .expect("insert code");
+        }
+        let client = reqwest::Client::new();
+        let res = client
+            .post(srv.url("/api/pair"))
+            .json(&serde_json::json!({"code": code, "device_name": "Pixel 8"}))
+            .send()
+            .await
+            .expect("pair");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["user"], "alex");
+        let token = body["token"].as_str().expect("token").to_string();
+        let device_id = body["device_id"].as_str().expect("device_id").to_string();
+
+        let me = client
+            .get(srv.url("/api/me"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("me");
+        assert_eq!(me.status(), StatusCode::OK);
+        let me_body: serde_json::Value = me.json().await.expect("json");
+        assert_eq!(me_body["user"], "alex");
+        assert_eq!(me_body["device_id"], device_id);
+
+        // The code is single use.
+        let replay = client
+            .post(srv.url("/api/pair"))
+            .json(&serde_json::json!({"code": code, "device_name": "again"}))
+            .send()
+            .await
+            .expect("replay");
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        let replay_body: serde_json::Value = replay.json().await.expect("json");
+        assert_eq!(replay_body["error"], "bad_code");
+
+        // An unknown code fails the same way.
+        let wrong = client
+            .post(srv.url("/api/pair"))
+            .json(&serde_json::json!({"code": "ZZZZZZZZZZ", "device_name": "x"}))
+            .send()
+            .await
+            .expect("wrong");
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn messages_forward_once_and_dedupe_on_client_msg_id() {
+        let mut srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({"client_msg_id": "abc-123", "text": "hello"});
+
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+        let res_body: serde_json::Value = res.json().await.expect("json");
+        let id = res_body["id"].as_i64().expect("message id");
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg.id, id.to_string());
+        assert_eq!(msg.sender, "alex");
+        assert_eq!(msg.platform_sender_id.as_deref(), Some("alex"));
+        assert_eq!(msg.reply_target, "alex");
+        assert_eq!(msg.content, "hello");
+        assert_eq!(msg.channel, "webapp");
+        assert_eq!(msg.channel_alias.as_deref(), Some("test"));
+
+        // A repeat of the same client_msg_id returns the stored id and must
+        // not reach the agent again.
+        let replay = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("replay");
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay_body: serde_json::Value = replay.json().await.expect("json");
+        assert_eq!(replay_body["id"], id);
+        assert!(rx.try_recv().is_err(), "replay must not re-forward");
+
+        // Oversized text is refused.
+        let long = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "long-1",
+                "text": "x".repeat(MAX_TEXT_CHARS + 1),
+            }))
+            .send()
+            .await
+            .expect("long");
+        assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+        let long_body: serde_json::Value = long.json().await.expect("json");
+        assert_eq!(long_body["error"], "message_too_long");
+    }
+
+    #[tokio::test]
+    async fn users_only_see_their_own_history() {
+        let srv = spawn_server(vec!["alex".to_string(), "bob".to_string()]).await;
+        let alex_token = srv.seed_device("alex");
+        {
+            let mut s = srv.store();
+            s.insert_inbound_message("bob", "secret for bob", "bob-1", "[]")
+                .expect("bob message");
+        }
+        let res = reqwest::Client::new()
+            .get(srv.url("/api/sync?after=0"))
+            .bearer_auth(&alex_token)
+            .send()
+            .await
+            .expect("sync");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["events"].as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn security_headers_present_and_no_cors() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let client = reqwest::Client::new();
+
+        let index = client.get(srv.url("/")).send().await.expect("index");
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_security_headers(&index);
+        // Cache-Control: no-store applies to /api/* only.
+        assert!(
+            index
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .is_none()
+        );
+
+        let api = client.get(srv.url("/api/me")).send().await.expect("api");
+        assert_security_headers(&api);
+        assert_eq!(
+            api.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_delivers_events_written_by_another_store_handle() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let mut res = reqwest::Client::new()
+            .get(srv.url("/api/stream?after=0"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("stream");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("text/event-stream")
+        );
+
+        // A separate connection writes the row, like another process would.
+        {
+            let mut other = srv.store();
+            other
+                .insert_inbound_message("alex", "cross-process", "xp-1", "[]")
+                .expect("insert");
+        }
+
+        let mut received = String::new();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            while !received.contains("cross-process") {
+                match res.chunk().await.expect("chunk read") {
+                    Some(bytes) => received.push_str(&String::from_utf8_lossy(&bytes)),
+                    None => panic!("stream closed before delivering the event"),
+                }
+            }
+        })
+        .await;
+        assert!(delivered.is_ok(), "event not delivered within 2 s");
+    }
+}

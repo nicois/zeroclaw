@@ -195,6 +195,10 @@ hermes = "none"
 openclaw = "supported"
 hermes = "supported"
 
+[channels.webapp]
+openclaw = "unsupported"
+hermes = "unsupported"
+
 # ── Provider slots ──────────────────────────────────────────────────────────
 # Source-walked from each upstream tree: OpenClaw extensions/ provider plugins
 # (litellm covers the custom passthrough), Hermes agent adapters + the

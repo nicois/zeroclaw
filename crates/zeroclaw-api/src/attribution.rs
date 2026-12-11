@@ -127,6 +127,8 @@ pub enum ChannelKind {
     #[strum(serialize = "wecom_ws")]
     WeComWs,
     Webhook,
+    #[strum(serialize = "webapp")]
+    WebApp,
     Wechat,
     WhatsappBusiness,
     WhatsappWeb,

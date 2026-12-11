@@ -288,7 +288,7 @@ impl Tool for CronAddTool {
                         "channel": {
                             "type": "string",
                             "pattern": cron::cron_delivery_channel_pattern(),
-                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
+                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, qq, whatsapp, webhook, webapp, lark, feishu, dingtalk, wechat, signal, email. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
                         },
                         "to": {
                             "type": "string",

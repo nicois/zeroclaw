@@ -1765,3 +1765,15 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+
+# Webapp channel CLI (zeroclaw channel webapp-pair / webapp-devices)
+cli-webapp-not-configured = webapp.{ $alias } is not configured. Add a [channels.webapp.{ $alias }] block first (see docs/book/src/channels/webapp.md).
+cli-webapp-pair-invalid-handle = '{ $user }' is not a valid user handle; handles match ^[a-z0-9][a-z0-9_-]{0,31}$.
+cli-webapp-pair-not-allowed = User '{ $user }' is not allowed on webapp.{ $alias }. Grant access first, e.g. a [peer_groups.webapp_{ $alias }] group with channel = "webapp.{ $alias }" and external_peers including "{ $user }", then re-run this command.
+cli-webapp-pair-link = Open on the phone: { $url }
+cli-webapp-pair-code = Pairing code: { $code } (valid for 15 minutes)
+cli-webapp-devices-header = Devices for webapp.{ $alias }:
+cli-webapp-devices-empty = No devices have paired yet. Run `zeroclaw channel webapp-pair --alias { $alias } --user <handle>`.
+cli-webapp-devices-row = { $id }  { $user }  { $name }  created { $created }  last seen { $last_seen }  { $state }
+cli-webapp-devices-revoked = Revoked device { $id }.
+cli-webapp-devices-no-such-device = No device with id '{ $id }'.

@@ -1,0 +1,99 @@
+# Web App
+
+The Web App channel runs its own small HTTPS server inside the ZeroClaw daemon
+and serves an installable chat app (PWA) plus a JSON API on its own port.
+Messages travel directly between your phone and the ZeroClaw host over TLS —
+no third-party server stores them. When the app is closed, you get a Web Push
+notification through the browser push service; by default the notification
+carries no message text, only "New message", and the app fetches the text from
+your host when you open it.
+
+Use this channel when you want a private, self-hosted chat replacement that
+does not depend on a messaging platform. It is completely separate from the
+ZeroClaw gateway/dashboard: no admin functions are reachable through it.
+
+## Who can talk to the agent
+
+{{#peer-group webapp}}
+
+A user is a handle matching `^[a-z0-9][a-z0-9_-]{0,31}$` (for example `alex`).
+Handles are granted through `peer_groups`, like every other channel; removing
+someone from the group locks them out immediately, even with a paired device.
+
+## Prerequisites
+
+- A ZeroClaw build with the `channel-webapp` feature enabled.
+- For any address that is not loopback: a TLS certificate and key (for example
+  Let's Encrypt via DNS-01), readable by the ZeroClaw user. Plain HTTP is
+  allowed only on a loopback `listen_addr`, such as when a reverse proxy runs
+  on the same host.
+- Reachability: the phone must be able to reach `listen_addr` — for example by
+  joining the same WireGuard network, or through your reverse proxy.
+
+Certificates are reloaded automatically when their files change on disk, so
+renewals copied to the host take effect without a restart.
+
+## Configure the channel
+
+{{#config-fields channels.webapp}}
+
+{{#config-where channels webapp}}
+
+Bind the channel to an agent via that agent's `channels` list, using the
+composite key `webapp.<alias>` (for example `webapp.home`).
+
+```toml
+[channels.webapp.home]
+enabled = true
+listen_addr = "10.100.10.20:8095"
+public_url = "https://chat.example.net:8095"
+tls_cert_path = "/home/zeroclaw/.zeroclaw/tls/fullchain.pem"
+tls_key_path = "/home/zeroclaw/.zeroclaw/tls/privkey.pem"
+
+[peer_groups.webapp_home]
+channel = "webapp.home"
+external_peers = ["nick"]
+```
+
+## Pair a device
+
+Pairing uses one-time codes; there are no accounts or passwords.
+
+```sh
+zeroclaw channel webapp-pair --alias home --user nick
+```
+
+The command prints a link like `https://chat.example.net:8095/#pair=<CODE>`
+plus the code itself, valid for 15 minutes and single use. Open the link on
+the phone, give the device a name, and you are in. The code rides in the URL
+fragment, so it never reaches server logs.
+
+Manage devices with:
+
+```sh
+zeroclaw channel webapp-devices --alias home
+zeroclaw channel webapp-devices --alias home --revoke <device_id>
+```
+
+## Notifications
+
+- **Android (Chrome):** tap "Enable notifications" in the app menu; Chrome
+  asks for permission and subscribes.
+- **iOS (Safari, 16.4+):** Web Push only works once the app is installed to
+  the Home Screen. Share → "Add to Home Screen", open it from there, then tap
+  "Enable notifications".
+
+Notifications go through the browser vendor's push service (Apple/Google/
+Mozilla) but are end-to-end encrypted to your browser, and by default carry
+no message text. Set `notification_preview = true` if you want the first 120
+characters of a reply in the notification instead.
+
+## Privacy notes
+
+- Messages travel directly over TLS between phone and host; the host is the
+  only intermediary.
+- Push subscriptions are stored per device; revoking a device deletes its
+  subscription.
+- Message history lives in a SQLite file under the data directory
+  (`channels/webapp/<alias>.db`) and is pruned after `history_days` (default
+  90). Uploaded files are deleted with the messages that reference them.

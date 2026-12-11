@@ -47,6 +47,7 @@ pub(crate) const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "qq",
     "whatsapp",
     "webhook",
+    "webapp",
     "lark",
     "feishu",
     "dingtalk",
