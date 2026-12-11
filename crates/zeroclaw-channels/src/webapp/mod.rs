@@ -440,6 +440,14 @@ impl Channel for WebAppChannel {
         self.apply_reaction(message_id, None)
     }
 
+    /// The PWA renders reactions pushed over SSE (design §6.7), so the
+    /// orchestrator's turn-progress reactions apply here. This override lives
+    /// in its own commit because the `supports_status_reactions` trait method
+    /// exists only on the local `status-reactions` branch (§10 step 4).
+    fn supports_status_reactions(&self) -> bool {
+        true
+    }
+
     async fn health_check(&self) -> bool {
         match self.open_store() {
             Ok(store) => store.ping(),
