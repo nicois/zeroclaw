@@ -1130,11 +1130,17 @@ function renderChat() {
   chat.append(header);
 
   let menu = null;
+  let menuDismiss = null; // tears down the outside-click/Escape listeners
+  const closeMenu = () => {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    notifMenu = null;
+    if (menuDismiss) menuDismiss();
+  };
   menuBtn.addEventListener("click", () => {
     if (menu) {
-      menu.remove();
-      menu = null;
-      notifMenu = null;
+      closeMenu();
       return;
     }
     menu = el("div", "menu");
@@ -1170,6 +1176,7 @@ function renderChat() {
         notifError.className = "ok";
         notifError.textContent = STRINGS.notificationsEnabled;
         notifLine.textContent = STRINGS.statusNotifications + ": " + STRINGS.notifOn;
+        closeMenu(); // success is recorded in the status line; reopen to see it
       }
     });
     menu.append(notifError);
@@ -1238,6 +1245,7 @@ function renderChat() {
         const res = await api("api/retention", { method: "PUT", body: { hours } });
         if (!res.ok) throw new Error("retention update failed: HTTP " + res.status);
         serverHours = hours;
+        closeMenu(); // applied; failures stay open so the inline error is visible
       } catch {
         if (menu && menu.contains(retentionRow)) {
           notifError.className = "error";
@@ -1259,18 +1267,14 @@ function renderChat() {
         clearBtn.textContent = STRINGS.clearHistoryConfirm;
         return;
       }
-      menu.remove();
-      menu = null;
-      notifMenu = null;
+      closeMenu();
       clearLocalHistory(list);
     });
     menu.append(clearBtn);
     const signOut = el("button", null, STRINGS.signOut);
 
     signOut.addEventListener("click", async () => {
-      menu.remove();
-      menu = null;
-      notifMenu = null;
+      closeMenu();
       stopStream();
       try {
         await api("api/logout", { method: "POST" });
@@ -1289,6 +1293,26 @@ function renderChat() {
     });
     menu.append(signOut);
     chat.append(menu);
+    // Conventional dismissal: pointerdown outside the menu (and outside the
+    // toggle button) or Escape closes it; a detached menu (re-render) cleans up.
+    const onPointerDown = (ev) => {
+      if (!menu || !menu.isConnected) {
+        closeMenu();
+        return;
+      }
+      if (menu.contains(ev.target) || menuBtn.contains(ev.target)) return;
+      closeMenu();
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === "Escape") closeMenu();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    menuDismiss = () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      menuDismiss = null;
+    };
   });
 
   const list = el("div", "messages");
