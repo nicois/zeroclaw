@@ -81,6 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sw.js", get(get_sw_js))
         .route("/manifest.webmanifest", get(get_manifest))
         .route("/icon.png", get(get_icon))
+        .route("/api/health", get(get_health))
         .route("/api/pair", post(post_pair))
         .route("/api/me", get(get_me))
         .route("/api/messages", post(post_messages))
@@ -126,6 +127,25 @@ fn log_server_error(err: &anyhow::Error, what: &str) {
             .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{err:#}")), "what": what})),
         "webapp: request failed"
     );
+}
+
+/// One diagnostic line at INFO (the level the journal keeps by default).
+/// Never pass message text, tokens, codes or full push endpoints.
+fn note(action: ::zeroclaw_log::Action, attrs: serde_json::Value, message: &str) {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), action).with_attrs(attrs),
+        message
+    );
+}
+
+/// The host of a push endpoint: enough to tell Google from Apple from
+/// Mozilla without logging the endpoint, which is a capability.
+fn endpoint_host(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
 }
 
 // ── security headers ─────────────────────────────────────────────
@@ -197,6 +217,14 @@ impl FromRequestParts<AppState> for AuthDevice {
             }
         };
         let Some(device) = device else {
+            // A token was presented but matches no active device: revoked,
+            // signed out, or from another install. The app goes back to its
+            // pairing screen.
+            note(
+                ::zeroclaw_log::Action::Reject,
+                serde_json::json!({"path": parts.uri.path()}),
+                "webapp: request with an unknown or revoked device token; app must pair again",
+            );
             return Err(unauthorized());
         };
         let peers = (state.peer_resolver)();
@@ -205,6 +233,16 @@ impl FromRequestParts<AppState> for AuthDevice {
             &device.user,
             crate::allowlist::Match::Sensitive,
         ) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_attrs(serde_json::json!({"user": device.user, "device_id": device.id})),
+                &format!(
+                    "webapp.{alias}: user '{user}' has a paired device but is not in peer_groups for webapp.{alias}; refused",
+                    alias = state.alias,
+                    user = device.user
+                )
+            );
             return Err(unauthorized());
         }
         // Refresh `last_seen_at` at most once per minute per device.
@@ -258,6 +296,12 @@ async fn get_icon(State(state): State<AppState>) -> Response {
     static_response(&state, "icon.png").await
 }
 
+/// Unauthenticated liveness check for whoever wires up a reverse proxy:
+/// `curl https://<host>/<prefix>/api/health`. Reveals nothing else.
+async fn get_health() -> Response {
+    Json(serde_json::json!({ "status": "ok" })).into_response()
+}
+
 async fn not_found() -> Response {
     api_error(StatusCode::NOT_FOUND, "not_found")
 }
@@ -288,6 +332,12 @@ async fn post_pair(
 ) -> Response {
     let ip = client.ip();
     if !state.pair_limiter.allows(ip) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_attrs(serde_json::json!({"client": ip.to_string()})),
+            "webapp: pairing rate limit reached for this client address; refusing for up to 10 minutes"
+        );
         return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     // Codes are issued in upper case; accept them however they were typed.
@@ -303,6 +353,11 @@ async fn post_pair(
         }
     };
     let Some(user) = user else {
+        note(
+            ::zeroclaw_log::Action::Reject,
+            serde_json::json!({"client": ip.to_string()}),
+            "webapp: pairing failed: the code is unknown, expired (15 min) or already used",
+        );
         state.pair_limiter.record_failure(ip);
         return api_error(StatusCode::BAD_REQUEST, "bad_code");
     };
@@ -329,7 +384,7 @@ async fn post_pair(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
         &format!(
-            "webapp.{alias}: device paired for user '{user}'",
+            "webapp.{alias}: device {device_id} ('{name}') paired for user '{user}'",
             alias = state.alias
         )
     );
@@ -471,6 +526,11 @@ async fn post_messages(
     if !created {
         // Idempotent replay: the row exists, and the agent must not see the
         // message twice.
+        note(
+            ::zeroclaw_log::Action::Skip,
+            serde_json::json!({"message_id": id, "user": auth.user}),
+            "webapp: repeated send of an already stored message; not passed on again",
+        );
         return Json(MessageIdResponse { id }).into_response();
     }
     let Some(tx) = state.tx.clone() else {
@@ -491,8 +551,26 @@ async fn post_messages(
         ..Default::default()
     };
     if tx.send(msg).await.is_err() {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(serde_json::json!({"message_id": id, "user": auth.user})),
+            "webapp: message stored but the agent is not accepting messages (shutting down?)"
+        );
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     }
+    note(
+        ::zeroclaw_log::Action::Inbound,
+        serde_json::json!({
+            "message_id": id,
+            "user": auth.user,
+            "device_id": auth.device_id,
+            "chars": body.text.chars().count(),
+            "attachments": rows.len(),
+        }),
+        &format!("webapp: message {id} received from '{}'", auth.user),
+    );
     Json(MessageIdResponse { id }).into_response()
 }
 
@@ -511,7 +589,14 @@ async fn post_upload(
     let limit = usize::try_from(state.max_upload_bytes).unwrap_or(usize::MAX);
     let data = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(bytes) => bytes.to_vec(),
-        Err(_) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+        Err(_) => {
+            note(
+                ::zeroclaw_log::Action::Reject,
+                serde_json::json!({"user": auth.user, "limit_bytes": state.max_upload_bytes}),
+                "webapp: upload refused: larger than max_upload_bytes (or the client gave up mid-upload)",
+            );
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+        }
     };
     // `X-File-Name` arrives percent-encoded (what `encodeURIComponent`
     // produces); fall back to a generic name when absent or malformed.
@@ -546,7 +631,14 @@ async fn post_upload(
     };
     let store = state.store.lock().await;
     match store.insert_file(&auth.user, path_str, &safe, &mime, size) {
-        Ok(file_id) => Json(serde_json::json!({ "file_id": file_id })).into_response(),
+        Ok(file_id) => {
+            note(
+                ::zeroclaw_log::Action::Write,
+                serde_json::json!({"user": auth.user, "bytes": size, "mime": mime}),
+                "webapp: upload stored",
+            );
+            Json(serde_json::json!({ "file_id": file_id })).into_response()
+        }
         Err(err) => {
             log_server_error(&err.context("webapp: upload row failed"), "uploads");
             internal()
@@ -699,6 +791,11 @@ async fn get_stream(
     // Counted while the driver runs, so Web Push skips a device whose app is
     // open; the guard uncounts it however the driver ends.
     let open = OpenStream::register(&state.connected, &auth.device_id);
+    note(
+        ::zeroclaw_log::Action::Connect,
+        serde_json::json!({"user": auth.user, "device_id": auth.device_id, "after": after}),
+        "webapp: live-update stream opened",
+    );
     // The driver ends as soon as the response stream is dropped (client
     // gone), even while idle.
     zeroclaw_spawn::spawn!(async move {
@@ -727,6 +824,7 @@ pub type ConnectedDevices = Arc<std::sync::Mutex<HashMap<String, usize>>>;
 struct OpenStream {
     connected: ConnectedDevices,
     device_id: String,
+    opened: std::time::Instant,
 }
 
 impl OpenStream {
@@ -739,12 +837,21 @@ impl OpenStream {
         Self {
             connected: Arc::clone(connected),
             device_id: device_id.to_string(),
+            opened: std::time::Instant::now(),
         }
     }
 }
 
 impl Drop for OpenStream {
     fn drop(&mut self) {
+        note(
+            ::zeroclaw_log::Action::Disconnect,
+            serde_json::json!({
+                "device_id": self.device_id,
+                "open_secs": self.opened.elapsed().as_secs(),
+            }),
+            "webapp: live-update stream closed",
+        );
         let mut connected = self.connected.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = connected.get_mut(&self.device_id) {
             *count -= 1;
@@ -851,12 +958,24 @@ async fn post_push_subscription(
     Json(body): Json<PushSubscriptionBody>,
 ) -> Response {
     if !body.endpoint.starts_with("https://") {
+        note(
+            ::zeroclaw_log::Action::Reject,
+            serde_json::json!({"device_id": auth.device_id}),
+            "webapp: push subscription refused: endpoint is not https",
+        );
         return api_error(StatusCode::BAD_REQUEST, "https_endpoint_required");
     }
     let (p256dh, auth_secret) =
         match push::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth) {
             Some(keys) => keys,
-            None => return api_error(StatusCode::BAD_REQUEST, "invalid_keys"),
+            None => {
+                note(
+                    ::zeroclaw_log::Action::Reject,
+                    serde_json::json!({"device_id": auth.device_id}),
+                    "webapp: push subscription refused: malformed keys",
+                );
+                return api_error(StatusCode::BAD_REQUEST, "invalid_keys");
+            }
         };
     let store = state.store.lock().await;
     if let Err(err) =
@@ -868,6 +987,15 @@ async fn post_push_subscription(
         );
         return internal();
     }
+    note(
+        ::zeroclaw_log::Action::Register,
+        serde_json::json!({
+            "user": auth.user,
+            "device_id": auth.device_id,
+            "push_service": endpoint_host(&body.endpoint),
+        }),
+        "webapp: device subscribed to push notifications",
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -880,6 +1008,11 @@ async fn delete_push_subscription(State(state): State<AppState>, auth: AuthDevic
         );
         return internal();
     }
+    note(
+        ::zeroclaw_log::Action::Unregister,
+        serde_json::json!({"device_id": auth.device_id}),
+        "webapp: device unsubscribed from push notifications",
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 

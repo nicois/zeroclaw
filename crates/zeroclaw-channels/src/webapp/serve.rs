@@ -102,7 +102,7 @@ pub async fn serve(
                     Err(_) => continue,
                 };
                 let tls_acceptor = tls_state.as_ref().map(|state| state.acceptor.clone());
-                spawn_connection(svc, tcp_stream, tls_acceptor, cancel.clone());
+                spawn_connection(svc, tcp_stream, remote_addr, tls_acceptor, cancel.clone());
             }
         }
     }
@@ -178,6 +178,7 @@ where
 fn spawn_connection<S>(
     svc: S,
     tcp_stream: tokio::net::TcpStream,
+    remote_addr: SocketAddr,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     cancel: CancellationToken,
 ) where
@@ -229,16 +230,33 @@ fn spawn_connection<S>(
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
                 let tls_stream = match accepted {
                     Ok(Ok(stream)) => stream,
-                    Err(_) => return, // handshake timed out
-                    Ok(Err(err)) => {
+                    // INFO, not DEBUG: behind a reverse proxy a failing
+                    // handshake usually means the proxy's TLS settings are
+                    // wrong, and that has to be visible in the journal.
+                    Err(_) => {
                         ::zeroclaw_log::record!(
-                            DEBUG,
+                            INFO,
                             ::zeroclaw_log::Event::new(
                                 module_path!(),
-                                ::zeroclaw_log::Action::Note
+                                ::zeroclaw_log::Action::Timeout
                             )
-                            .with_attrs(::serde_json::json!({"error": format!("{err}")})),
-                            "webapp: TLS handshake failed; dropping connection"
+                            .with_attrs(::serde_json::json!({"client": remote_addr.to_string()})),
+                            "webapp: TLS handshake timed out; dropping connection"
+                        );
+                        return;
+                    }
+                    Ok(Err(err)) => {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_attrs(::serde_json::json!({
+                                "client": remote_addr.to_string(),
+                                "error": format!("{err}"),
+                            })),
+                            "webapp: TLS handshake failed; dropping connection (plain HTTP sent to the TLS port, or the client does not trust the certificate?)"
                         );
                         return;
                     }

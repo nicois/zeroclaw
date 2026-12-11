@@ -193,6 +193,17 @@ pub(crate) fn write_workspace_file(
 
 // ── The channel ──────────────────────────────────────────────────
 
+/// What happened to one outbound message's push notifications.
+#[derive(Default)]
+struct PushTally {
+    subscriptions: usize,
+    /// Push service host per delivered notification.
+    delivered: Vec<String>,
+    app_open: usize,
+    failed: usize,
+    removed: usize,
+}
+
 /// One `[channels.webapp.<alias>]` instance: its own listener, its own
 /// SQLite store under `<data_dir>/channels/webapp/<alias>.db`.
 pub struct WebAppChannel {
@@ -412,13 +423,15 @@ impl Channel for WebAppChannel {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Outbound)
                 .with_attrs(::serde_json::json!({"message_id": id})),
             &format!(
-                "webapp.{alias}: delivered outbound message {id}",
-                alias = self.alias
+                "webapp.{alias}: outbound message {id} stored for '{recipient}'",
+                alias = self.alias,
+                recipient = message.recipient
             )
         );
         // Best effort: the message is stored already, so a push failure
         // never fails send() (design §6.6 step 6).
-        self.push_to_subscribers(&message.recipient, &content).await;
+        self.push_to_subscribers(id, &message.recipient, &content)
+            .await;
         Ok(())
     }
 
@@ -476,7 +489,7 @@ impl WebAppChannel {
     /// the recipient except devices with an open stream in this process.
     /// Failures are logged (endpoint host only — the URL is a capability)
     /// and never propagate.
-    async fn push_to_subscribers(&self, user: &str, content: &str) {
+    async fn push_to_subscribers(&self, message_id: i64, user: &str, content: &str) {
         let (subs, vapid, seq) = {
             let mut store = match self.open_store() {
                 Ok(store) => store,
@@ -493,6 +506,7 @@ impl WebAppChannel {
                 }
             };
             if subs.is_empty() {
+                self.log_push_summary(message_id, user, &PushTally::default());
                 return;
             }
             let vapid = match push::vapid(&mut store) {
@@ -533,8 +547,13 @@ impl WebAppChannel {
             "seq": seq,
             "tag": format!("webapp-{}", self.alias),
         });
+        let mut tally = PushTally {
+            subscriptions: subs.len(),
+            ..PushTally::default()
+        };
         for sub in &subs {
             if connected.contains_key(&sub.device_id) {
+                tally.app_open += 1;
                 continue;
             }
             // The endpoint URL is a capability: log its host only.
@@ -578,8 +597,9 @@ impl WebAppChannel {
                 }
             };
             match push::deliver(&client, &sub.endpoint, &encrypted, authorization).await {
-                Ok(push::Delivery::Delivered) => {}
+                Ok(push::Delivery::Delivered) => tally.delivered.push(host),
                 Ok(push::Delivery::Gone) => {
+                    tally.removed += 1;
                     if let Ok(store) = self.open_store() {
                         let _ = store.delete_push_subscription(&sub.device_id);
                     }
@@ -597,13 +617,51 @@ impl WebAppChannel {
                     );
                 }
                 Ok(push::Delivery::Failed(reason)) => {
+                    tally.failed += 1;
                     Self::log_push_failure("delivery", &format!("{reason} (host {host})"));
                 }
                 Err(err) => {
+                    tally.failed += 1;
                     Self::log_push_failure("delivery", &format!("{err:#} (host {host})"));
                 }
             }
         }
+        self.log_push_summary(message_id, user, &tally);
+    }
+
+    /// One line per outbound message saying what happened to its
+    /// notifications, so "why did my phone not buzz?" has an answer.
+    fn log_push_summary(&self, message_id: i64, user: &str, tally: &PushTally) {
+        let summary = if tally.subscriptions == 0 {
+            "no device has enabled notifications".to_string()
+        } else {
+            format!(
+                "{} subscription(s): {} delivered, {} skipped (app open), {} failed, {} removed (gone)",
+                tally.subscriptions,
+                tally.delivered.len(),
+                tally.app_open,
+                tally.failed,
+                tally.removed
+            )
+        };
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send).with_attrs(
+                ::serde_json::json!({
+                    "message_id": message_id,
+                    "user": user,
+                    "subscriptions": tally.subscriptions,
+                    "delivered_via": tally.delivered,
+                    "app_open": tally.app_open,
+                    "failed": tally.failed,
+                    "removed": tally.removed,
+                })
+            ),
+            &format!(
+                "webapp.{alias}: push for message {message_id}: {summary}",
+                alias = self.alias
+            )
+        );
     }
 
     fn log_push_failure(what: &str, detail: &str) {
