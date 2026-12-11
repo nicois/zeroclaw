@@ -1031,10 +1031,16 @@ async fn put_retention(
 ) -> Response {
     let hours = store::clamp_retention_hours(body.hours);
     {
-        let store = state.store.lock().await;
+        let mut store = state.store.lock().await;
         if let Err(err) = store.set_retention_hours(hours) {
             log_server_error(&err.context("webapp: retention write failed"), "retention");
             return internal();
+        }
+        // A narrowed window must take effect now, not at the next daily
+        // sweep tick: prune with the value just written so the next sync
+        // already reflects the change instead of waiting for a restart.
+        if let Err(err) = store.retain() {
+            log_server_error(&err.context("webapp: retention prune failed"), "retention");
         }
     }
     note(
@@ -1402,6 +1408,66 @@ mod tests {
             .expect("put low");
         let body: serde_json::Value = res.json().await.expect("json");
         assert_eq!(body["hours"], 1);
+    }
+
+    #[tokio::test]
+    async fn put_retention_prunes_immediately_with_the_new_window() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as i64;
+        {
+            let conn = rusqlite::Connection::open(&srv.db_path).expect("open db");
+            conn.execute(
+                "INSERT INTO messages (user, direction, body, attachments, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "alex",
+                    "in",
+                    "old",
+                    "[]",
+                    "c-old",
+                    now - 2 * 3_600_000,
+                    now - 2 * 3_600_000
+                ],
+            )
+            .expect("insert expired");
+            conn.execute(
+                "INSERT INTO messages (user, direction, body, attachments, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params!["alex", "in", "fresh", "[]", "c-fresh", now, now],
+            )
+            .expect("insert fresh");
+        }
+        let res = reqwest::Client::new()
+            .put(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "hours": 1 }))
+            .send()
+            .await
+            .expect("put");
+        assert_eq!(res.status(), StatusCode::OK);
+        // The PUT itself must prune: without the in-handler retain() an
+        // expired row survived until the next daily sweep tick or restart.
+        let conn = rusqlite::Connection::open(&srv.db_path).expect("reopen db");
+        let expired: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE client_msg_id = ?1",
+                rusqlite::params!["c-old"],
+                |row| row.get(0),
+            )
+            .expect("count expired");
+        let fresh: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE client_msg_id = ?1",
+                rusqlite::params!["c-fresh"],
+                |row| row.get(0),
+            )
+            .expect("count fresh");
+        assert_eq!(expired, 0);
+        assert_eq!(fresh, 1);
     }
 
     #[tokio::test]
