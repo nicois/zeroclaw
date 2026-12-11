@@ -48,6 +48,11 @@ const STRINGS = {
   stopRecording: "Stop recording",
   recordFailed: "Could not record. Check microphone access.",
   uploadFailed: "Upload failed. Try again.",
+  uploadTooLarge: "That file is larger than the server allows.",
+  messageTooLong: "Message is too long (16,000 characters max).",
+  invalidRequest: "The server did not accept that message.",
+  badFileId: "One of the attachments is no longer available.",
+  serverUnavailable: "The server is not accepting messages right now. Try again shortly.",
   attachment: "Attachment",
   fileUnavailable: "File unavailable",
 };
@@ -105,6 +110,33 @@ async function api(path, options = {}) {
     throw new Error("unauthorized");
   }
   return res;
+}
+
+// ── server error keys ────────────────────────────────────────────
+
+// Failed responses carry {"error": "<key>"} (see http.rs). Keys the app
+// understands map to specific STRINGS copy; unknown keys and unreadable
+// bodies yield null so callers keep their generic fallback.
+const ERROR_KEY_STRINGS = {
+  too_large: "uploadTooLarge",
+  message_too_long: "messageTooLong",
+  invalid_request: "invalidRequest",
+  bad_file_id: "badFileId",
+  unavailable: "serverUnavailable",
+};
+
+/** Parse a failed response's JSON error body and return the STRINGS entry
+ * for its key, or null when the body cannot be read or the key is unknown. */
+async function serverErrorText(res) {
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    return null;
+  }
+  const key = data && typeof data.error === "string" ? data.error : null;
+  if (!key || !Object.hasOwn(ERROR_KEY_STRINGS, key)) return null;
+  return STRINGS[ERROR_KEY_STRINGS[key]];
 }
 
 // ── DOM helpers ──────────────────────────────────────────────────
@@ -605,7 +637,10 @@ function redrawTail(e, m, list) {
   } else {
     e.row.append(el("div", "meta", formatTime(m.created_at)));
     if (m.reaction) e.row.append(el("div", "reaction", m.reaction));
-    if (m.failed) e.row.append(retryButton(m, list));
+    if (m.failed) {
+      if (m.failureReason) e.row.append(el("div", "meta", m.failureReason));
+      e.row.append(retryButton(m, list));
+    }
   }
 }
 
@@ -853,18 +888,19 @@ async function sendChatMessage(text, fileIds, clientMsgId, list, createdAt) {
       });
       renderMessages(list);
     } else {
-      markFailed(pendingId, list);
+      markFailed(pendingId, list, await serverErrorText(res));
     }
   } catch {
-    markFailed(pendingId, list);
+    markFailed(pendingId, list, null);
   }
 }
 
-function markFailed(pendingId, list) {
+function markFailed(pendingId, list, reason) {
   const pending = messages.get(pendingId);
   if (pending) {
     pending.pending = false;
     pending.failed = true;
+    pending.failureReason = reason || null;
   }
   renderMessages(list);
 }
@@ -1140,6 +1176,7 @@ function renderChat() {
     if (!files && !text) return;
     const fileIds = [];
     if (files && files.length) {
+      let uploadReason = null;
       try {
         for (const file of files) {
           const res = await api("api/uploads", {
@@ -1150,7 +1187,10 @@ function renderChat() {
             },
             rawBody: file,
           });
-          if (!res.ok) throw new Error("upload failed");
+          if (!res.ok) {
+            uploadReason = await serverErrorText(res);
+            throw new Error("upload failed");
+          }
           const data = await res.json();
           uploadedFiles.set(data.file_id, {
             name: file.name || STRINGS.attachment,
@@ -1159,7 +1199,7 @@ function renderChat() {
           fileIds.push(data.file_id);
         }
       } catch {
-        composerError.textContent = STRINGS.uploadFailed;
+        composerError.textContent = uploadReason || STRINGS.uploadFailed;
         return;
       }
     }
