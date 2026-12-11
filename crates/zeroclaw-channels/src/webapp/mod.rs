@@ -27,6 +27,7 @@ use axum::body::Body;
 use axum::response::Response;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::schema::WebAppConfig;
 
@@ -111,6 +112,81 @@ pub(crate) fn static_asset(app_dir: Option<&Path>, name: &str) -> Option<Respons
     builder.body(Body::from(body)).ok()
 }
 
+/// Outbound media marker kinds the web app renders (design §6.6 step 2).
+const OUTBOUND_MARKER_KINDS: &[&str] = &["IMAGE", "DOCUMENT", "AUDIO", "VOICE", "VIDEO"];
+
+/// Why an outbound marker was not attached. Carries no target, so logging
+/// one cannot leak a local path (same rule as `signal.rs`).
+#[derive(Debug, Clone, Copy)]
+enum MarkerRefusal {
+    /// Trust-boundary refusal: the target was never read.
+    Refused(&'static str),
+    /// Allowed, but the file could not be copied.
+    Failed(&'static str),
+}
+
+impl MarkerRefusal {
+    fn outcome(self) -> &'static str {
+        match self {
+            Self::Refused(_) => "refused",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Refused(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
+/// Keep `[A-Za-z0-9._-]`, replace everything else with `_`, at most 80
+/// characters (design §6.4). The caller prefixes a UUID, so even an
+/// all-replaced name stays traversal-safe.
+pub(crate) fn sanitize_file_name(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .take(80)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "file".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Write `data` to `<workspace>/webapp_files/<uuid>-<sanitized name>` with
+/// mode 0600 and return `(path, safe_name, size)`. The `files` row is
+/// inserted by the caller: an HTTP handler must not hold the store lock
+/// across the disk write.
+pub(crate) fn write_workspace_file(
+    workspace: &Path,
+    name: &str,
+    data: &[u8],
+) -> Result<(PathBuf, String, i64)> {
+    let safe = sanitize_file_name(name);
+    let dir = workspace.join("webapp_files");
+    std::fs::create_dir_all(&dir).context("failed to create webapp_files directory")?;
+    let disk_id = Uuid::new_v4().to_string();
+    let path = dir.join(format!("{disk_id}-{safe}"));
+    std::fs::write(&path, data).context("failed to write webapp file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .context("failed to set webapp file mode")?;
+    }
+    let size = i64::try_from(data.len()).context("webapp file larger than i64")?;
+    Ok((path, safe, size))
+}
+
 // ── The channel ──────────────────────────────────────────────────
 
 /// One `[channels.webapp.<alias>]` instance: its own listener, its own
@@ -134,6 +210,10 @@ pub struct WebAppChannel {
     connected: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     notification_title: String,
     notification_preview: bool,
+    /// Owning agent's workspace: uploads and outbound marker copies land in
+    /// `<workspace>/webapp_files/`. Falls back to `data_dir` when unset.
+    workspace: Option<PathBuf>,
+    max_upload_bytes: u64,
     cancel: OnceLock<CancellationToken>,
 }
 
@@ -158,8 +238,25 @@ impl WebAppChannel {
             connected: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             notification_title: config.notification_title.clone(),
             notification_preview: config.notification_preview,
+            workspace: None,
+            max_upload_bytes: config.max_upload_bytes,
             cancel: OnceLock::new(),
         }
+    }
+
+    /// Point the channel at its owning agent's workspace (design §6.4).
+    pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
+        self.workspace = Some(dir);
+        self
+    }
+
+    /// Where uploaded and marker-copied files live; `data_dir` doubles as
+    /// the fallback for orphan channels, mirroring
+    /// `Config::channel_workspace_dir`.
+    fn effective_workspace(&self) -> PathBuf {
+        self.workspace
+            .clone()
+            .unwrap_or_else(|| self.data_dir.clone())
     }
 
     fn store_path(&self) -> PathBuf {
@@ -290,6 +387,8 @@ impl Channel for WebAppChannel {
             notify: self.notify.clone(),
             connected: Arc::clone(&self.connected),
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
+            workspace: self.effective_workspace(),
+            max_upload_bytes: self.max_upload_bytes,
         };
         let router = http::build_router(state);
         serve::serve(listener, router, tls, cancel).await
@@ -305,10 +404,10 @@ impl Channel for WebAppChannel {
                 recipient = message.recipient
             );
         }
-        let id = {
-            let mut store = self.open_store()?;
-            store.insert_outbound_message(&message.recipient, &message.content, "[]")?
-        };
+        let mut store = self.open_store()?;
+        let (content, attachments) =
+            self.prepare_outbound(&message.recipient, &mut store, &message.content);
+        let id = store.insert_outbound_message(&message.recipient, &content, &attachments)?;
         self.notify.notify_waiters();
         ::zeroclaw_log::record!(
             INFO,
@@ -321,8 +420,7 @@ impl Channel for WebAppChannel {
         );
         // Best effort: the message is stored already, so a push failure
         // never fails send() (design §6.6 step 6).
-        self.push_to_subscribers(&message.recipient, &message.content)
-            .await;
+        self.push_to_subscribers(&message.recipient, &content).await;
         Ok(())
     }
 
@@ -507,6 +605,100 @@ impl WebAppChannel {
         );
     }
 
+    /// Split `[KIND:path]` markers out of outbound content, copy the
+    /// referenced workspace files into `webapp_files/`, and return the
+    /// cleaned text plus the attachments JSON for the message row.
+    /// Unresolvable markers are removed and logged; their targets never
+    /// reach the log.
+    fn prepare_outbound(
+        &self,
+        user: &str,
+        store: &mut store::Store,
+        content: &str,
+    ) -> (String, String) {
+        let (cleaned, markers) =
+            crate::util::parse_attachment_markers_of_kinds(content, OUTBOUND_MARKER_KINDS);
+        if markers.is_empty() {
+            return (cleaned, "[]".to_string());
+        }
+        let mut entries = Vec::with_capacity(markers.len());
+        for (kind, target) in &markers {
+            match self.marker_target_file(user, store, target) {
+                Ok(entry) => entries.push(entry),
+                Err(refusal) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "kind": kind,
+                                "outcome": refusal.outcome(),
+                                "reason": refusal.reason(),
+                            })),
+                        "webapp: dropping unresolved outbound attachment marker"
+                    );
+                }
+            }
+        }
+        let json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+        (cleaned, json)
+    }
+
+    /// Resolve one marker target into a stored webapp file: only regular
+    /// files inside the workspace, copied under `webapp_files/`. Returns
+    /// the attachments JSON entry for the message row.
+    fn marker_target_file(
+        &self,
+        user: &str,
+        store: &mut store::Store,
+        target: &str,
+    ) -> std::result::Result<serde_json::Value, MarkerRefusal> {
+        let target = target.trim();
+        if target.contains("://") || target.starts_with("data:") || target.starts_with("file:") {
+            return Err(MarkerRefusal::Refused("scheme"));
+        }
+        let workspace = std::fs::canonicalize(self.effective_workspace())
+            .map_err(|_| MarkerRefusal::Refused("no_workspace"))?;
+        // `join` anchors a relative target in the workspace and keeps an
+        // absolute one; canonicalizing resolves `..` and symlinks.
+        let path = match std::fs::canonicalize(workspace.join(target)) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(MarkerRefusal::Failed("not_found"));
+            }
+            Err(_) => return Err(MarkerRefusal::Failed("read_error")),
+        };
+        if !path.starts_with(&workspace) {
+            return Err(MarkerRefusal::Refused("outside_workspace"));
+        }
+        let metadata = std::fs::metadata(&path).map_err(|_| MarkerRefusal::Failed("read_error"))?;
+        if !metadata.is_file() {
+            return Err(MarkerRefusal::Failed("not_a_file"));
+        }
+        if metadata.len() > self.max_upload_bytes {
+            return Err(MarkerRefusal::Failed("too_large"));
+        }
+        let data = std::fs::read(&path).map_err(|_| MarkerRefusal::Failed("read_error"))?;
+        let original_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let mime = mime_guess::from_path(&path)
+            .first_raw()
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let (stored_path, safe, size) = write_workspace_file(&workspace, original_name, &data)
+            .map_err(|_| MarkerRefusal::Failed("store_failed"))?;
+        let path_str = stored_path
+            .to_str()
+            .ok_or(MarkerRefusal::Failed("store_failed"))?;
+        let file_id = store
+            .insert_file(user, path_str, &safe, &mime, size)
+            .map_err(|_| MarkerRefusal::Failed("store_failed"))?;
+        Ok(serde_json::json!({
+            "file_id": file_id,
+            "name": safe,
+            "mime": mime,
+        }))
+    }
+
     /// Shared body of `add_reaction`/`remove_reaction`: parse the id, apply,
     /// record the event, wake streams.
     fn apply_reaction(&self, message_id: &str, reaction: Option<&str>) -> Result<()> {
@@ -596,7 +788,7 @@ impl ::zeroclaw_api::attribution::Attributable for WebAppChannel {
 
 #[cfg(test)]
 mod tests {
-    use ring::signature::UnparsedPublicKey;
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -605,6 +797,8 @@ mod tests {
             enabled: true,
             listen_addr: listen_addr.to_string(),
             public_url: public_url.to_string(),
+            // derive(Default) yields 0 here; serde supplies 25 MiB in prod.
+            max_upload_bytes: 26_214_400,
             ..Default::default()
         }
     }
@@ -742,5 +936,182 @@ mod tests {
             .await
             .expect_err("oversized emoji refused");
         assert!(format!("{err:#}").contains("exceeds"), "{err}");
+    }
+
+    /// Outbound markers become stored attachments; anything unresolvable is
+    /// stripped from the text (design §6.6 step 2, §9).
+    #[tokio::test]
+    async fn send_stores_marker_files_and_strips_markers() {
+        let data = TempDir::new().expect("data dir");
+        let ws = TempDir::new().expect("workspace dir");
+        std::fs::write(ws.path().join("photo.png"), b"png-bytes").expect("seed file");
+
+        let ch = WebAppChannel::new(
+            "test",
+            &config("127.0.0.1:0", "http://127.0.0.1"),
+            data.path().to_path_buf(),
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(ws.path().to_path_buf());
+
+        let content = format!(
+            "see [IMAGE:{}] plus [IMAGE:/etc/passwd] and [DOCUMENT:https://evil.example/x]",
+            ws.path().join("photo.png").display()
+        );
+        ch.send(&SendMessage::new(content, "nick"))
+            .await
+            .expect("send");
+
+        let store = store::Store::open(&store::Store::db_path(data.path(), "test")).expect("store");
+        let events = store.sync_events("nick", 0, 10).expect("sync");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert!(event.body.contains("plus"), "text kept: {}", event.body);
+        assert!(!event.body.contains("[IMAGE"), "markers stripped");
+        assert!(!event.body.contains("[DOCUMENT"), "scheme markers stripped");
+
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&event.attachments).expect("attachments json");
+        assert_eq!(entries.len(), 1, "only the workspace file was attached");
+        assert_eq!(entries[0]["name"], "photo.png");
+
+        // The copy under webapp_files/ carries the original bytes.
+        let copied: Vec<_> = std::fs::read_dir(ws.path().join("webapp_files"))
+            .expect("webapp_files dir")
+            .map(|entry| entry.expect("directory entry"))
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(std::fs::read(copied[0].path()).expect("read"), b"png-bytes");
+    }
+
+    /// `send()` stores the message and attempts Web Push against a fake push
+    /// service (design §9): an accepted push keeps the subscription, a 410
+    /// removes it.
+    #[tokio::test]
+    async fn send_attempts_push_to_a_fake_push_service() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use ring::signature::KeyPair;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // A valid P-256 subscription key, so payload encryption succeeds.
+        let rng = ring::rand::SystemRandom::new();
+        let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .expect("keygen");
+        let keypair = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            doc.as_ref(),
+            &rng,
+        )
+        .expect("parse");
+        let ua_public: [u8; 65] = keypair.public_key().as_ref().try_into().expect("65 bytes");
+
+        #[derive(Clone)]
+        struct Capture {
+            received: Arc<AtomicUsize>,
+            encoding: Arc<std::sync::Mutex<String>>,
+            gone: Arc<AtomicBool>,
+        }
+
+        async fn handler(
+            State(capture): State<Capture>,
+            headers: axum::http::HeaderMap,
+        ) -> (axum::http::StatusCode, &'static str) {
+            capture.received.fetch_add(1, Ordering::SeqCst);
+            if let Some(value) = headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+            {
+                *capture.encoding.lock().expect("encoding lock") = value.to_string();
+            }
+            if capture.gone.load(Ordering::SeqCst) {
+                return (axum::http::StatusCode::GONE, "gone");
+            }
+            (axum::http::StatusCode::OK, "ok")
+        }
+
+        let capture = Capture {
+            received: Arc::new(AtomicUsize::new(0)),
+            encoding: Arc::new(std::sync::Mutex::new(String::new())),
+            gone: Arc::new(AtomicBool::new(false)),
+        };
+        let app = axum::Router::new()
+            .route("/push", post(handler))
+            .with_state(capture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    task_cancel.cancelled().await;
+                })
+                .await
+                .ok();
+        });
+
+        let data = TempDir::new().expect("data dir");
+        let store = store::Store::open(&store::Store::db_path(data.path(), "test")).expect("store");
+        let device_id = store
+            .create_device("nick", "test device", &[0u8; 32])
+            .expect("device");
+        store
+            .replace_push_subscription(
+                &device_id,
+                &format!("http://{addr}/push"),
+                &ua_public,
+                &[9u8; 16],
+            )
+            .expect("subscription");
+
+        let ch = WebAppChannel::new(
+            "test",
+            &config("127.0.0.1:0", "http://127.0.0.1"),
+            data.path().to_path_buf(),
+            Arc::new(Vec::new),
+        );
+        ch.send(&SendMessage::new("hello", "nick"))
+            .await
+            .expect("send");
+
+        assert_eq!(
+            capture.received.load(Ordering::SeqCst),
+            1,
+            "push attempted once"
+        );
+        assert_eq!(
+            *capture.encoding.lock().expect("encoding lock"),
+            "aes128gcm"
+        );
+        assert_eq!(
+            store
+                .push_subscriptions_for_user("nick")
+                .expect("subs")
+                .len(),
+            1,
+            "accepted push keeps the subscription"
+        );
+
+        // 410 Gone: the subscription is removed.
+        capture.gone.store(true, Ordering::SeqCst);
+        ch.send(&SendMessage::new("again", "nick"))
+            .await
+            .expect("send again");
+        assert_eq!(capture.received.load(Ordering::SeqCst), 2);
+        assert!(
+            store
+                .push_subscriptions_for_user("nick")
+                .expect("subs")
+                .is_empty(),
+            "gone subscription deleted"
+        );
+
+        drop(cancel);
     }
 }

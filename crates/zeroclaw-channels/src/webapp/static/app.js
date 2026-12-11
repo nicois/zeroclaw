@@ -25,7 +25,13 @@ const STRINGS = {
   notificationsBlocked: "Notifications are blocked. Enable them in the browser settings for this site.",
   addToHomeFirst: "Add to Home Screen first, then open the app again.",
   notificationFailed: "Could not enable notifications.",
-
+  attach: "Attach files",
+  recordVoice: "Record a voice message",
+  stopRecording: "Stop recording",
+  recordFailed: "Could not record. Check microphone access.",
+  uploadFailed: "Upload failed. Try again.",
+  attachment: "Attachment",
+  fileUnavailable: "File unavailable",
 };
 
 const KEYS = {
@@ -63,7 +69,11 @@ function clearSession() {
 async function api(path, options = {}) {
   const init = { method: options.method || "GET", headers: {} };
   if (token) init.headers["Authorization"] = "Bearer " + token;
-  if (options.body !== undefined) {
+  Object.assign(init.headers, options.headers || {});
+  if (options.rawBody !== undefined) {
+    // Uploads send the file bytes as-is; the caller sets Content-Type.
+    init.body = options.rawBody;
+  } else if (options.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(options.body);
   }
@@ -182,6 +192,7 @@ function applyEvent(event) {
     existing.body = m.body;
     existing.reaction = m.reaction;
     existing.direction = m.direction;
+    if (Array.isArray(m.attachments)) existing.attachments = m.attachments;
   } else {
     messages.set(m.id, {
       id: m.id,
@@ -189,9 +200,73 @@ function applyEvent(event) {
       body: m.body,
       reaction: m.reaction,
       created_at: m.created_at,
+      attachments: Array.isArray(m.attachments) ? m.attachments : [],
     });
   }
   if (typeof event.seq === "number" && event.seq > latestSeq) latestSeq = event.seq;
+}
+
+// ── attachments ──────────────────────────────────────────────────
+
+/** file_id -> Promise<blob URL>; repeated renders reuse one fetch. */
+const blobUrls = new Map();
+
+/** file_id -> {name, mime} recorded at upload time, for optimistic rows. */
+const uploadedFiles = new Map();
+
+function uploadedFileMeta(fileId) {
+  const meta = uploadedFiles.get(fileId);
+  return {
+    file_id: fileId,
+    name: meta ? meta.name : STRINGS.attachment,
+    mime: meta ? meta.mime : "",
+  };
+}
+
+function blobUrlFor(fileId) {
+  let pending = blobUrls.get(fileId);
+  if (!pending) {
+    pending = api("/api/files/" + encodeURIComponent(fileId))
+      .then((res) => {
+        if (!res.ok) throw new Error("file fetch failed");
+        return res.blob();
+      })
+      .then((blob) => URL.createObjectURL(blob));
+    blobUrls.set(fileId, pending);
+  }
+  return pending;
+}
+
+/** One attachment: images inline, audio with controls, anything else as a
+ * download link. All via blob: URLs fetched with the auth header. */
+function attachmentNode(att) {
+  const wrap = el("div", "attachment");
+  const mime = String(att.mime || "").split(";")[0].trim().toLowerCase();
+  const name = att.name || STRINGS.attachment;
+  let node;
+  if (mime.startsWith("image/")) {
+    node = el("img");
+    node.alt = name;
+  } else if (mime.startsWith("audio/")) {
+    node = el("audio");
+    node.controls = true;
+  } else {
+    node = el("a", "download-link", name);
+  }
+  blobUrlFor(att.file_id)
+    .then((url) => {
+      if (node.tagName === "A") {
+        node.href = url;
+        node.download = name;
+      } else {
+        node.src = url;
+      }
+    })
+    .catch(() => {
+      wrap.replaceChildren(el("div", "meta", STRINGS.fileUnavailable));
+    });
+  wrap.append(node);
+  return wrap;
 }
 
 function retryButton(m, list) {
@@ -199,9 +274,10 @@ function retryButton(m, list) {
   retry.addEventListener("click", () => {
     // Retry reuses the same client_msg_id: the server dedupes on it.
     const body = m.body;
+    const fileIds = m.fileIds || [];
     const createdAt = m.created_at;
     messages.delete(m.id);
-    void postMessage(body, m.clientMsgId, list, createdAt);
+    void postMessage(body, fileIds, m.clientMsgId, list, createdAt);
   });
   return retry;
 }
@@ -210,7 +286,9 @@ function renderMessages(list) {
   list.replaceChildren();
   for (const m of messages.values()) {
     const row = el("div", "msg " + (m.direction === "in" ? "in" : "out"));
-    row.append(el("div", "bubble", m.body));
+    const bubble = el("div", "bubble", m.body);
+    for (const att of m.attachments || []) bubble.append(attachmentNode(att));
+    row.append(bubble);
     if (m.pending) {
       row.append(el("div", "meta pending-mark", STRINGS.sending));
     } else {
@@ -302,11 +380,12 @@ function startStream(list) {
 }
 
 /**
- * POST one message with its idempotency key. Optimistic "sending" row first;
- * on success swap in the server id, on failure keep the row with a retry
- * button that reuses the same client_msg_id.
+ * POST one message with its idempotency key and uploaded file ids.
+ * Optimistic "sending" row first; on success swap in the server id, on
+ * failure keep the row with a retry button that reuses the same
+ * client_msg_id.
  */
-async function postMessage(text, clientMsgId, list, createdAt) {
+async function postMessage(text, fileIds, clientMsgId, list, createdAt) {
   const pendingId = "pending-" + clientMsgId;
   messages.set(pendingId, {
     id: pendingId,
@@ -317,12 +396,14 @@ async function postMessage(text, clientMsgId, list, createdAt) {
     pending: true,
     failed: false,
     clientMsgId: clientMsgId,
+    fileIds: fileIds,
+    attachments: fileIds.map(uploadedFileMeta),
   });
   renderMessages(list);
   try {
     const res = await api("/api/messages", {
       method: "POST",
-      body: { client_msg_id: clientMsgId, text: text },
+      body: { client_msg_id: clientMsgId, text: text, file_ids: fileIds },
     });
     if (res.ok) {
       const data = await res.json();
@@ -334,6 +415,7 @@ async function postMessage(text, clientMsgId, list, createdAt) {
         body: text,
         reaction: null,
         created_at: createdAt || Date.now(),
+        attachments: fileIds.map(uploadedFileMeta),
       });
       renderMessages(list);
     } else {
@@ -458,6 +540,8 @@ function renderChat() {
       }
       clearSession();
       messages.clear();
+      blobUrls.clear();
+      uploadedFiles.clear();
       latestSeq = 0;
       renderPairing();
     });
@@ -468,20 +552,130 @@ function renderChat() {
   const list = el("div", "messages");
   chat.append(list);
 
-  // Composer: textarea plus a send button (touch); Enter sends on desktop.
+  // Composer: attach + voice buttons, textarea, send button (touch);
+  // Enter sends on desktop.
   const composer = el("div", "composer");
   const input = el("textarea");
   input.placeholder = STRINGS.messagePlaceholder;
   input.rows = 1;
+  const composerError = el("div", "error");
+  const fileInput = el("input");
+  fileInput.type = "file";
+  fileInput.multiple = true;
+  fileInput.accept = "image/*,audio/*,application/pdf";
+  fileInput.className = "file-input";
+  const attachBtn = el("button", "attach", "📎");
+  attachBtn.title = STRINGS.attach;
+  const recordBtn = el("button", "record", "🎤");
+  recordBtn.title = STRINGS.recordVoice;
   const sendBtn = el("button", "send primary", STRINGS.sendButton);
 
-  function submit() {
+  /** Upload the given files, then send text + their ids. On the first
+   * upload failure nothing is sent and the text stays in the box. */
+  async function sendSelection(files) {
     const text = input.value.trim();
-    if (!text) return;
+    if (!files && !text) return;
+    const fileIds = [];
+    if (files && files.length) {
+      try {
+        for (const file of files) {
+          const res = await api("/api/uploads", {
+            method: "POST",
+            headers: {
+              "Content-Type": file.type || "application/octet-stream",
+              "X-File-Name": encodeURIComponent(file.name || "file"),
+            },
+            rawBody: file,
+          });
+          if (!res.ok) throw new Error("upload failed");
+          const data = await res.json();
+          uploadedFiles.set(data.file_id, {
+            name: file.name || STRINGS.attachment,
+            mime: file.type || "",
+          });
+          fileIds.push(data.file_id);
+        }
+      } catch {
+        composerError.textContent = STRINGS.uploadFailed;
+        return;
+      }
+    }
+    if (!text && fileIds.length === 0) return;
     input.value = "";
     input.style.height = "";
-    void postMessage(text, crypto.randomUUID(), list);
+    composerError.textContent = "";
+    void postMessage(text, fileIds, crypto.randomUUID(), list);
   }
+
+  function submit() {
+    void sendSelection(null);
+  }
+
+  fileInput.addEventListener("change", () => {
+    const files = Array.from(fileInput.files || []);
+    fileInput.value = "";
+    if (files.length) void sendSelection(files);
+  });
+  attachBtn.addEventListener("click", () => fileInput.click());
+
+  // Voice: tap to start, tap again to stop; the clip uploads and sends
+  // like any attachment. webm where supported, mp4 on iOS.
+  let recorder = null;
+  let chunks = [];
+
+  function recorderType() {
+    if (!window.MediaRecorder) return "";
+    if (MediaRecorder.isTypeSupported("audio/webm")) return "audio/webm";
+    if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
+    return "";
+  }
+
+  recordBtn.addEventListener("click", async () => {
+    if (recorder) {
+      recorder.stop();
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      composerError.textContent = STRINGS.recordFailed;
+      return;
+    }
+    const type = recorderType();
+    try {
+      recorder = type
+        ? new MediaRecorder(stream, { mimeType: type })
+        : new MediaRecorder(stream);
+    } catch {
+      stream.getTracks().forEach((track) => track.stop());
+      recorder = null;
+      composerError.textContent = STRINGS.recordFailed;
+      return;
+    }
+    chunks = [];
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size) chunks.push(event.data);
+    };
+    recorder.onstop = () => {
+      stream.getTracks().forEach((track) => track.stop());
+      recordBtn.classList.remove("recording");
+      recordBtn.textContent = "🎤";
+      recordBtn.title = STRINGS.recordVoice;
+      const blob = new Blob(chunks, {
+        type: (recorder && recorder.mimeType) || "audio/webm",
+      });
+      chunks = [];
+      recorder = null;
+      if (!blob.size) return;
+      const ext = blob.type.includes("mp4") ? "m4a" : "webm";
+      void sendSelection([new File([blob], "voice-note." + ext, { type: blob.type })]);
+    };
+    recorder.start();
+    recordBtn.classList.add("recording");
+    recordBtn.textContent = "⏹";
+    recordBtn.title = STRINGS.stopRecording;
+  });
 
   sendBtn.addEventListener("click", submit);
   input.addEventListener("keydown", (e) => {
@@ -495,8 +689,8 @@ function renderChat() {
     input.style.height = Math.min(input.scrollHeight, 120) + "px";
   });
 
-  composer.append(input, sendBtn);
-  chat.append(composer);
+  composer.append(fileInput, attachBtn, recordBtn, input, sendBtn);
+  chat.append(composerError, composer);
   app.append(chat);
 
   void (async () => {

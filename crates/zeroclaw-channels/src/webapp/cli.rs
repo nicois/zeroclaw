@@ -158,7 +158,6 @@ fn device_state(revoked_at: Option<i64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ring::signature::UnparsedPublicKey;
 
     use super::*;
 

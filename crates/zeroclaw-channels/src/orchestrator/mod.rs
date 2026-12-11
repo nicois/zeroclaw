@@ -13609,12 +13609,11 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("webapp", &alias))
             };
-            Ok(Arc::new(WebAppChannel::new(
-                alias,
-                wa,
-                config.data_dir.clone(),
-                peer_resolver,
-            )))
+            let workspace_key = format!("webapp.{alias}");
+            Ok(Arc::new(
+                WebAppChannel::new(alias, wa, config.data_dir.clone(), peer_resolver)
+                    .with_workspace_dir(config.channel_workspace_dir(&workspace_key)),
+            ))
         }
         #[cfg(not(feature = "channel-webapp"))]
         "webapp" => {
@@ -15397,12 +15396,12 @@ fn collect_configured_channels_with_authority(
             display_name: "WebApp",
             alias: Some(alias.clone()),
             channel: crate::paced_channel::PacedChannel::wrap(
-                Arc::new(WebAppChannel::new(
-                    alias.clone(),
-                    wa,
-                    config.data_dir.clone(),
-                    peer_resolver,
-                )),
+                Arc::new(
+                    WebAppChannel::new(alias.clone(), wa, config.data_dir.clone(), peer_resolver)
+                        .with_workspace_dir(
+                            config.channel_workspace_dir(&format!("webapp.{alias}")),
+                        ),
+                ),
                 wa,
             ),
         });

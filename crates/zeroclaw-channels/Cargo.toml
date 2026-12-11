@@ -235,6 +235,7 @@ tls-client = ["dep:tokio-rustls", "dep:webpki-roots"]
 # Private web app chat channel (PWA + Web Push); own HTTPS listener.
 channel-webapp = [
   "dep:axum",
+  "dep:mime_guess",
   "dep:rusqlite",
   "dep:ring",
   "dep:zeroclaw-tls",

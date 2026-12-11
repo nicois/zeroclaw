@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{FromRequestParts, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
@@ -23,14 +23,19 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use zeroclaw_api::channel::ChannelMessage;
+use zeroclaw_api::media::MediaAttachment;
 
-use crate::webapp::{pairing, push, static_asset, store};
+use crate::webapp::{pairing, push, static_asset, store, write_workspace_file};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
 
 /// Upper bound on the app-supplied idempotency key.
 const MAX_CLIENT_MSG_ID_LEN: usize = 128;
+
+/// Upper bound on `file_ids` per message, so one message cannot pull an
+/// unbounded number of files into memory.
+const MAX_FILES_PER_MESSAGE: usize = 10;
 
 /// JSON request bodies beyond this are rejected (uploads get their own,
 /// larger limit).
@@ -61,6 +66,9 @@ pub struct AppState {
     /// them. Empty for one-shot instances.
     pub connected: Arc<std::sync::Mutex<HashSet<String>>>,
     pub pair_limiter: Arc<pairing::PairRateLimiter>,
+    /// Where `/api/uploads` writes: the owning agent's workspace.
+    pub workspace: PathBuf,
+    pub max_upload_bytes: u64,
 }
 
 /// Build the full router. `serve.rs` serves it with connect-info so the
@@ -76,6 +84,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pair", post(post_pair))
         .route("/api/me", get(get_me))
         .route("/api/messages", post(post_messages))
+        .route("/api/uploads", post(post_upload))
+        .route("/api/files/{id}", get(get_file))
         .route("/api/sync", get(get_sync))
         .route("/api/stream", get(get_stream))
         .route("/api/logout", post(post_logout))
@@ -375,6 +385,8 @@ async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
 struct PostMessagesRequest {
     client_msg_id: String,
     text: String,
+    #[serde(default)]
+    file_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -391,15 +403,62 @@ async fn post_messages(
     if client_msg_id.is_empty() || client_msg_id.len() > MAX_CLIENT_MSG_ID_LEN {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if body.text.is_empty() {
+    if body.text.is_empty() && body.file_ids.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if body.file_ids.len() > MAX_FILES_PER_MESSAGE {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     if body.text.chars().count() > MAX_TEXT_CHARS {
         return api_error(StatusCode::BAD_REQUEST, "message_too_long");
     }
+    // Resolve the attachments first: an unknown or foreign id fails the
+    // whole request, and the message row is only written once every file
+    // is in hand.
+    let rows = {
+        let store = state.store.lock().await;
+        let mut rows = Vec::with_capacity(body.file_ids.len());
+        for file_id in &body.file_ids {
+            match store.get_file(file_id) {
+                Ok(Some(file)) if file.user == auth.user => rows.push((file_id.clone(), file)),
+                // Unknown id or someone else's file: identical answer, so
+                // the route does not reveal which ids exist.
+                Ok(_) => return api_error(StatusCode::BAD_REQUEST, "bad_file_id"),
+                Err(err) => {
+                    log_server_error(&err.context("webapp: file lookup failed"), "messages");
+                    return internal();
+                }
+            }
+        }
+        rows
+    };
+    let mut medias = Vec::with_capacity(rows.len());
+    let mut entries = Vec::with_capacity(rows.len());
+    for (file_id, file) in &rows {
+        // Read outside the store lock: a large file must not stall it.
+        let data = match std::fs::read(&file.path) {
+            Ok(data) => data,
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "bad_file_id"),
+        };
+        medias.push(MediaAttachment {
+            file_name: file.name.clone(),
+            data,
+            mime_type: Some(file.mime.clone()),
+            // The web app renders attachments itself; no marker is rendered
+            // into the text (same choice as `email_channel.rs`).
+            marker: None,
+        });
+        entries.push(serde_json::json!({
+            "file_id": file_id,
+            "name": file.name,
+            "mime": file.mime,
+        }));
+    }
+    let attachments_json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
     let (id, created) = {
         let mut store = state.store.lock().await;
-        match store.insert_inbound_message(&auth.user, &body.text, client_msg_id, "[]") {
+        match store.insert_inbound_message(&auth.user, &body.text, client_msg_id, &attachments_json)
+        {
             Ok(result) => result,
             Err(err) => {
                 log_server_error(&err.context("webapp: inbound insert failed"), "messages");
@@ -427,13 +486,141 @@ async fn post_messages(
         channel: "webapp".to_string(),
         channel_alias: Some(state.alias.clone()),
         timestamp: u64::try_from(store::now_millis() / 1000).unwrap_or(0),
-        attachments: vec![],
+        attachments: medias,
         ..Default::default()
     };
     if tx.send(msg).await.is_err() {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     }
     Json(MessageIdResponse { id }).into_response()
+}
+
+// ── uploads and files ────────────────────────────────────────────
+
+async fn post_upload(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    // `to_bytes` caps the read at `max_upload_bytes` itself (the global
+    // 64 KiB `DefaultBodyLimit` does not apply to this route's extractor
+    // path), and its only realistic failure is the length limit — mapped
+    // to the API's JSON `too_large` so the contract holds at any size.
+    let limit = usize::try_from(state.max_upload_bytes).unwrap_or(usize::MAX);
+    let data = match axum::body::to_bytes(request.into_body(), limit).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+    };
+    // `X-File-Name` arrives percent-encoded (what `encodeURIComponent`
+    // produces); fall back to a generic name when absent or malformed.
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .and_then(percent_decode);
+    let name = raw_name.as_deref().unwrap_or("file");
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    // Write first, lock second: the disk write must not hold the store.
+    let (path, safe, size) = match write_workspace_file(&state.workspace, name, &data) {
+        Ok(value) => value,
+        Err(err) => {
+            log_server_error(&err.context("webapp: upload write failed"), "uploads");
+            return internal();
+        }
+    };
+    let path_str = match path.to_str() {
+        Some(path_str) => path_str,
+        None => {
+            log_server_error(
+                &anyhow::Error::msg("webapp upload path is not UTF-8"),
+                "uploads",
+            );
+            return internal();
+        }
+    };
+    let store = state.store.lock().await;
+    match store.insert_file(&auth.user, path_str, &safe, &mime, size) {
+        Ok(file_id) => Json(serde_json::json!({ "file_id": file_id })).into_response(),
+        Err(err) => {
+            log_server_error(&err.context("webapp: upload row failed"), "uploads");
+            internal()
+        }
+    }
+}
+
+async fn get_file(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Path(id): Path<String>,
+) -> Response {
+    let file = {
+        let store = state.store.lock().await;
+        match store.get_file(&id) {
+            Ok(Some(file)) if file.user == auth.user => file,
+            // Unknown id or someone else's file: identical answer.
+            Ok(_) => return api_error(StatusCode::NOT_FOUND, "not_found"),
+            Err(err) => {
+                log_server_error(&err.context("webapp: file lookup failed"), "files");
+                return internal();
+            }
+        }
+    };
+    let data = match std::fs::read(&file.path) {
+        Ok(data) => data,
+        Err(_) => {
+            // Retention may have deleted the bytes between row and read.
+            return api_error(StatusCode::NOT_FOUND, "not_found");
+        }
+    };
+    let disposition = format!("inline; filename*=UTF-8''{}", percent_encode(&file.name));
+    Response::builder()
+        .header(header::CONTENT_TYPE, &file.mime)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(axum::body::Body::from(data))
+        .unwrap_or_else(|_| internal())
+}
+
+/// RFC 3986 unreserved set plus nothing else; everything else becomes
+/// `%XX` (for `filename*=` values).
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode an RFC 3986 percent-encoded string (what `encodeURIComponent`
+/// produces). `None` on a malformed escape or invalid UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(u8::try_from(hi * 16 + lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // ── sync ─────────────────────────────────────────────────────────
@@ -674,6 +861,7 @@ mod tests {
     struct TestServer {
         base: String,
         db_path: std::path::PathBuf,
+        workspace: std::path::PathBuf,
         peers: Arc<std::sync::Mutex<Vec<String>>>,
         rx: Option<mpsc::Receiver<ChannelMessage>>,
         _dir: TempDir,
@@ -710,6 +898,7 @@ mod tests {
     async fn spawn_server(peers: Vec<String>) -> TestServer {
         let dir = TempDir::new().expect("tempdir");
         let db_path = store::Store::db_path(dir.path(), "test");
+        let workspace = dir.path().join("ws");
         let (tx, rx) = mpsc::channel(16);
         let peers = Arc::new(std::sync::Mutex::new(peers));
         let state = AppState {
@@ -727,6 +916,9 @@ mod tests {
             notify: Arc::new(Notify::new()),
             connected: Arc::new(std::sync::Mutex::new(HashSet::new())),
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
+            workspace: workspace.clone(),
+            // Small enough for the oversize test, big enough for the rest.
+            max_upload_bytes: 4096,
         };
         let router = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -743,6 +935,7 @@ mod tests {
             db_path,
             peers,
             rx: Some(rx),
+            workspace,
             _dir: dir,
             cancel,
         }
@@ -1043,5 +1236,168 @@ mod tests {
         })
         .await;
         assert!(delivered.is_ok(), "event not delivered within 2 s");
+    }
+
+    /// Upload a file, read it back, and verify the on-disk copy is private.
+    #[tokio::test]
+    async fn upload_roundtrip_serves_the_file_back() {
+        let srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .header("X-File-Name", "photo%20vacation.jpg")
+            .header("Content-Type", "image/jpeg")
+            .body(vec![7u8; 512])
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        let res = client
+            .get(srv.url(&format!("/api/files/{file_id}")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("fetch");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg"),
+            "stored MIME type is served"
+        );
+        assert!(
+            res.headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|d| d.contains("photo_vacation.jpg")),
+            "sanitized name in disposition"
+        );
+        assert_eq!(res.bytes().await.expect("bytes").to_vec(), vec![7u8; 512]);
+
+        // The disk copy is owner-private (design §6.4: mode 0600).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entries: Vec<_> = std::fs::read_dir(srv.workspace.join("webapp_files"))
+                .expect("webapp_files dir")
+                .map(|entry| entry.expect("directory entry"))
+                .collect();
+            assert_eq!(entries.len(), 1);
+            let meta = entries[0].metadata().expect("file metadata");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_upload_is_rejected_with_too_large() {
+        let srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let res = reqwest::Client::new()
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .body(vec![0u8; 5000]) // over the harness's 4096-byte cap
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "too_large");
+    }
+
+    #[tokio::test]
+    async fn other_users_files_are_not_visible() {
+        let srv = spawn_server(vec!["nick".to_string(), "alex".to_string()]).await;
+        let nick = srv.seed_device("nick");
+        let alex = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&nick)
+            .header("Content-Type", "text/plain")
+            .body(b"secret".to_vec())
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        // Another user's GET is a plain 404: existence stays hidden.
+        let res = client
+            .get(srv.url(&format!("/api/files/{file_id}")))
+            .bearer_auth(&alex)
+            .send()
+            .await
+            .expect("fetch");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // And their message cannot reference it either.
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&alex)
+            .json(&serde_json::json!({
+                "client_msg_id": "steal-1",
+                "text": "mine now",
+                "file_ids": [file_id],
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "bad_file_id");
+    }
+
+    #[tokio::test]
+    async fn messages_with_file_ids_forward_attachments() {
+        let mut srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .header("X-File-Name", "note.txt")
+            .header("Content-Type", "text/plain")
+            .body(b"hello file".to_vec())
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "with-file",
+                "text": "look",
+                "file_ids": [file_id],
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg.attachments.len(), 1);
+        let att = &msg.attachments[0];
+        assert_eq!(att.file_name, "note.txt");
+        assert_eq!(att.data, b"hello file".to_vec());
+        assert_eq!(att.mime_type.as_deref(), Some("text/plain"));
+        assert!(att.marker.is_none(), "the PWA renders attachments itself");
     }
 }

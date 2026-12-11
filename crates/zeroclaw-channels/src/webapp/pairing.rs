@@ -129,7 +129,6 @@ impl PairRateLimiter {
 
 #[cfg(test)]
 mod tests {
-    use ring::signature::UnparsedPublicKey;
 
     use super::*;
 
