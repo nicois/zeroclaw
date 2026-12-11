@@ -197,6 +197,11 @@ const messages = new Map();
  * `messages` so a render only touches what changed. Cleared wherever
  * `messages` is cleared. */
 const messageRows = new Map();
+/** "sep-<local YYYY-MM-DD>" -> the rendered day-separator row for that
+ * local day, kept in step with `messageRows` so renders create and drop
+ * separators alongside message rows. Cleared wherever `messageRows` is
+ * cleared. */
+const daySepRows = new Map();
 let latestSeq = 0;
 let streamController = null;
 let streamBackoffMs = 1000;
@@ -215,6 +220,20 @@ const STREAM_SILENCE_MS = 60000;
 
 function formatTime(ms) {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/** Local calendar-day key (YYYY-MM-DD) of a timestamp; rows on different
+ * keys are separated by a day-separator row. */
+function dayKey(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+
+/** Separator label, e.g. "Tuesday, Dec 9, 2025". Locale formatting, so no
+ * STRINGS entry is needed. */
+function formatDay(ms) {
+  return new Date(ms).toLocaleDateString([], { weekday: "long", year: "numeric", month: "short", day: "numeric" });
 }
 
 function applyEvent(event) {
@@ -511,8 +530,9 @@ function appendFormatted(bubble, body) {
 }
 
 // ── incremental message rendering ────────────────────────────────
-// Rows live in `messageRows`, keyed by message id. A render creates rows
-// for new messages, updates only the parts of an existing row whose state
+// Rows live in `messageRows`, keyed by message id; day separators live in
+// `daySepRows`, keyed by local date. A render creates rows for new
+// messages, updates only the parts of an existing row whose state
 // changed, and removes rows for dropped messages. Rebuilding everything on
 // every SSE frame would stop audio mid-clip, refetch images and yank the
 // scroll to the bottom.
@@ -539,6 +559,12 @@ function createMessageRow() {
   const bubble = el("div", "bubble");
   row.append(bubble);
   return { row, bubble, atts: [], last: null };
+}
+
+/** Separator row marking the start of a local calendar day. The label is
+ * derived from the day key, which never changes for a given row. */
+function createSepRow(label) {
+  return { row: el("div", "day-sep", label) };
 }
 
 /** Redraw an existing row's body, keeping its attachment nodes. Body markup
@@ -635,6 +661,16 @@ function renderMessages(list) {
 
   const ordered = orderedMessages();
 
+  // One day separator per run of same-local-day messages (including the
+  // first row), keyed "sep-<YYYY-MM-DD>".
+  const wantedSeps = new Set();
+  let prevDay = null;
+  for (const m of ordered) {
+    const day = dayKey(m.created_at);
+    if (day !== prevDay) wantedSeps.add("sep-" + day);
+    prevDay = day;
+  }
+
   // Remove rows whose message is gone.
   const wanted = new Set();
   for (const m of ordered) wanted.add(m.id);
@@ -644,20 +680,40 @@ function renderMessages(list) {
       messageRows.delete(key);
     }
   }
+  for (const key of Array.from(daySepRows.keys())) {
+    if (!wantedSeps.has(key)) {
+      daySepRows.get(key).row.remove();
+      daySepRows.delete(key);
+    }
+  }
 
-  // Place each row in order. The cursor walk with insertBefore preserves
-  // the server-id order (unsent/pending last) and leaves room for future
-  // date separators to be interleaved without reworking this loop.
+  // Place rows in order, interleaving separators. The cursor walk with
+  // insertBefore preserves the server-id order (unsent/pending last).
   let cursor = list.firstChild;
+  const place = (node) => {
+    if (cursor !== node) list.insertBefore(node, cursor);
+    cursor = node.nextSibling;
+  };
+  prevDay = null;
   for (const m of ordered) {
+    const day = dayKey(m.created_at);
+    if (day !== prevDay) {
+      const sepKey = "sep-" + day;
+      let s = daySepRows.get(sepKey);
+      if (!s) {
+        s = createSepRow(formatDay(m.created_at));
+        daySepRows.set(sepKey, s);
+      }
+      place(s.row);
+    }
+    prevDay = day;
     let e = messageRows.get(m.id);
     if (!e) {
       e = createMessageRow();
       messageRows.set(m.id, e);
     }
     syncMessage(e, m, list);
-    if (cursor !== e.row) list.insertBefore(e.row, cursor);
-    cursor = e.row.nextSibling;
+    place(e.row);
   }
 
   if (stick) list.scrollTop = list.scrollHeight;
@@ -1045,6 +1101,7 @@ function renderChat() {
       clearSession();
       messages.clear();
       messageRows.clear();
+      daySepRows.clear();
       blobUrls.clear();
       cancelBlobRetries();
       uploadedFiles.clear();
@@ -1300,6 +1357,7 @@ document.addEventListener("visibilitychange", () => {
 function startChat() {
   messages.clear();
   messageRows.clear();
+  daySepRows.clear();
   cancelBlobRetries();
   latestSeq = 0;
   renderChat();
