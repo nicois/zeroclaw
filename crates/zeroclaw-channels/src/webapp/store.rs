@@ -421,7 +421,7 @@ impl Store {
         insert_event(&tx, user, "message", id)?;
         tx.commit()
             .context("failed to commit inbound webapp message")?;
-        Ok((id as i64, true))
+        Ok((id, true))
     }
 
     /// Insert an outbound message plus its `events` row in one transaction.
@@ -445,7 +445,7 @@ impl Store {
         insert_event(&tx, user, "message", id)?;
         tx.commit()
             .context("failed to commit outbound webapp message")?;
-        Ok(id as i64)
+        Ok(id)
     }
 
     /// Set or clear the reaction emoji of an **inbound** message and record a

@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 use zeroclaw_api::channel::ChannelMessage;
 
-use crate::webapp::{pairing, static_asset, store};
+use crate::webapp::{pairing, push, static_asset, store};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
@@ -79,6 +79,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sync", get(get_sync))
         .route("/api/stream", get(get_stream))
         .route("/api/logout", post(post_logout))
+        .route(
+            "/api/push/subscription",
+            post(post_push_subscription).delete(delete_push_subscription),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .layer(axum::middleware::from_fn(security_headers))
@@ -158,58 +162,56 @@ pub struct AuthDevice {
 impl FromRequestParts<AppState> for AuthDevice {
     type Rejection = Response;
 
-    fn from_request_parts(
+    async fn from_request_parts(
         parts: &mut axum::http::request::Parts,
         state: &AppState,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        async move {
-            let bearer = parts
-                .headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(str::trim);
-            let Some(bearer) = bearer else {
-                return Err(unauthorized());
-            };
-            let token_sha = pairing::token_sha256(bearer);
-            let device = {
-                let store = state.store.lock().await;
-                match store.active_device_by_token(&token_sha) {
-                    Ok(device) => device,
-                    Err(err) => {
-                        log_server_error(&err.context("webapp: device lookup failed"), "auth");
-                        return Err(internal());
-                    }
-                }
-            };
-            let Some(device) = device else {
-                return Err(unauthorized());
-            };
-            let peers = (state.peer_resolver)();
-            if !crate::allowlist::is_user_allowed(
-                &peers,
-                &device.user,
-                crate::allowlist::Match::Sensitive,
-            ) {
-                return Err(unauthorized());
-            }
-            // Refresh `last_seen_at` at most once per minute per device.
-            let now = store::now_millis();
-            let stale = device
-                .last_seen_at
-                .map_or(true, |seen| now - seen >= LAST_SEEN_THROTTLE_MILLIS);
-            if stale {
-                let store = state.store.lock().await;
-                if let Err(err) = store.touch_device_last_seen(&device.id, now) {
-                    log_server_error(&err.context("webapp: last_seen touch failed"), "auth");
+    ) -> Result<Self, Self::Rejection> {
+        let bearer = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        let Some(bearer) = bearer else {
+            return Err(unauthorized());
+        };
+        let token_sha = pairing::token_sha256(bearer);
+        let device = {
+            let store = state.store.lock().await;
+            match store.active_device_by_token(&token_sha) {
+                Ok(device) => device,
+                Err(err) => {
+                    log_server_error(&err.context("webapp: device lookup failed"), "auth");
+                    return Err(internal());
                 }
             }
-            Ok(AuthDevice {
-                device_id: device.id,
-                user: device.user,
-            })
+        };
+        let Some(device) = device else {
+            return Err(unauthorized());
+        };
+        let peers = (state.peer_resolver)();
+        if !crate::allowlist::is_user_allowed(
+            &peers,
+            &device.user,
+            crate::allowlist::Match::Sensitive,
+        ) {
+            return Err(unauthorized());
         }
+        // Refresh `last_seen_at` at most once per minute per device.
+        let now = store::now_millis();
+        let stale = device
+            .last_seen_at
+            .is_none_or(|seen| now - seen >= LAST_SEEN_THROTTLE_MILLIS);
+        if stale {
+            let store = state.store.lock().await;
+            if let Err(err) = store.touch_device_last_seen(&device.id, now) {
+                log_server_error(&err.context("webapp: last_seen touch failed"), "auth");
+            }
+        }
+        Ok(AuthDevice {
+            device_id: device.id,
+            user: device.user,
+        })
     }
 }
 
@@ -344,13 +346,27 @@ fn sanitize_device_name(raw: &str) -> String {
 struct MeResponse {
     user: String,
     device_id: String,
+    /// base64url uncompressed P-256 point: the browser's applicationServerKey.
+    vapid_public_key: String,
 }
 
-async fn get_me(auth: AuthDevice) -> Json<MeResponse> {
+async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
+    let vapid_public_key = {
+        let mut store = state.store.lock().await;
+        match push::vapid(&mut store) {
+            Ok(vapid) => vapid.public_key_b64,
+            Err(err) => {
+                log_server_error(&err.context("webapp: VAPID key failed"), "me");
+                return internal();
+            }
+        }
+    };
     Json(MeResponse {
         user: auth.user,
         device_id: auth.device_id,
+        vapid_public_key,
     })
+    .into_response()
 }
 
 // ── messages ─────────────────────────────────────────────────────
@@ -586,8 +602,65 @@ async fn post_logout(State(state): State<AppState>, auth: AuthDevice) -> Respons
     }
     StatusCode::NO_CONTENT.into_response()
 }
+
+// ── push subscriptions ───────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PushSubscriptionBody {
+    endpoint: String,
+    keys: PushKeysBody,
+}
+
+#[derive(Deserialize)]
+struct PushKeysBody {
+    #[serde(rename = "p256dh")]
+    p256dh: String,
+    auth: String,
+}
+
+/// Stores the browser's `PushSubscription.toJSON()`, replacing any previous
+/// subscription for this device. The endpoint must be https (design §6.4).
+async fn post_push_subscription(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Json(body): Json<PushSubscriptionBody>,
+) -> Response {
+    if !body.endpoint.starts_with("https://") {
+        return api_error(StatusCode::BAD_REQUEST, "https_endpoint_required");
+    }
+    let (p256dh, auth_secret) =
+        match push::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth) {
+            Some(keys) => keys,
+            None => return api_error(StatusCode::BAD_REQUEST, "invalid_keys"),
+        };
+    let store = state.store.lock().await;
+    if let Err(err) =
+        store.replace_push_subscription(&auth.device_id, &body.endpoint, &p256dh, &auth_secret)
+    {
+        log_server_error(
+            &err.context("webapp: push subscription store failed"),
+            "push-subscribe",
+        );
+        return internal();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn delete_push_subscription(State(state): State<AppState>, auth: AuthDevice) -> Response {
+    let store = state.store.lock().await;
+    if let Err(err) = store.delete_push_subscription(&auth.device_id) {
+        log_server_error(
+            &err.context("webapp: push subscription delete failed"),
+            "push-unsubscribe",
+        );
+        return internal();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 mod tests {
+
     use std::time::Duration;
 
     use tempfile::TempDir;

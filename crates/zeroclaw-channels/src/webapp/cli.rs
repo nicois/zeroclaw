@@ -25,10 +25,10 @@ fn require_instance<'a>(
 }
 
 fn not_configured(alias: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{}",
-        get_required_cli_string_with_args("cli-webapp-not-configured", &[("alias", alias)],)
-    )
+    anyhow::Error::msg(get_required_cli_string_with_args(
+        "cli-webapp-not-configured",
+        &[("alias", alias)],
+    ))
 }
 
 /// `zeroclaw channel webapp-pair --alias <alias> --user <handle>`:
@@ -158,6 +158,8 @@ fn device_state(revoked_at: Option<i64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ring::signature::UnparsedPublicKey;
+
     use super::*;
 
     #[test]

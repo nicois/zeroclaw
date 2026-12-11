@@ -5,7 +5,7 @@
 //! from the OS CSPRNG via `ring::rand`, stored only as SHA-256 and valid for
 //! 15 minutes, single use. Device tokens are 32 random bytes, base64url.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ pub fn random_bytes(len: usize) -> Result<Vec<u8>> {
     let rng = SystemRandom::new();
     let mut buf = vec![0u8; len];
     rng.fill(&mut buf)
-        .map_err(|e| anyhow!("system RNG failed: {e}"))?;
+        .map_err(|e| anyhow::Error::msg(format!("system RNG failed: {e}")))?;
     Ok(buf)
 }
 
@@ -129,6 +129,8 @@ impl PairRateLimiter {
 
 #[cfg(test)]
 mod tests {
+    use ring::signature::UnparsedPublicKey;
+
     use super::*;
 
     #[test]
