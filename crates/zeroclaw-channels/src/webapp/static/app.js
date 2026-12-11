@@ -100,6 +100,7 @@ async function api(path, options = {}) {
     // Token revoked or user removed from the allowlist: back to pairing.
     clearSession();
     stopStream();
+    cancelBlobRetries();
     renderPairing();
     throw new Error("unauthorized");
   }
@@ -244,6 +245,9 @@ function applyEvent(event) {
 /** file_id -> Promise<blob URL>; repeated renders reuse one fetch. */
 const blobUrls = new Map();
 
+/** file_id -> pending retry timer; at most one automatic retry per id. */
+const blobRetries = new Map();
+
 /** file_id -> {name, mime} recorded at upload time, for optimistic rows. */
 const uploadedFiles = new Map();
 
@@ -256,18 +260,70 @@ function uploadedFileMeta(fileId) {
   };
 }
 
+function fetchBlobUrl(fileId) {
+  return api("api/files/" + encodeURIComponent(fileId))
+    .then((res) => {
+      if (!res.ok) throw new Error("file fetch failed");
+      return res.blob();
+    })
+    .then((blob) => URL.createObjectURL(blob));
+}
+
+/** A transient failure (phone slept mid-fetch, Wi-Fi blip, retention
+ * delete) must not poison the cache: give one delayed second chance so
+ * recovery needs no reload. At most one pending timer per file id; a
+ * failed retry stays evicted and is not rescheduled — later renders
+ * retry naturally through blobUrlFor. */
+function scheduleBlobRetry(fileId) {
+  if (!token) return;
+  if (blobRetries.has(fileId)) return;
+  blobRetries.set(fileId, setTimeout(() => {
+    blobRetries.delete(fileId);
+    if (!token) return;
+    // A render may have started a fresh fetch meanwhile; that promise
+    // owns its own outcome.
+    if (blobUrls.has(fileId)) return;
+    fetchBlobUrl(fileId)
+      .then((url) => {
+        blobUrls.set(fileId, Promise.resolve(url));
+        refreshAttachmentRows(fileId);
+      })
+      .catch(() => {});
+  }, 5000));
+}
+
+function cancelBlobRetries() {
+  for (const timer of blobRetries.values()) clearTimeout(timer);
+  blobRetries.clear();
+}
+
 function blobUrlFor(fileId) {
   let pending = blobUrls.get(fileId);
   if (!pending) {
-    pending = api("api/files/" + encodeURIComponent(fileId))
-      .then((res) => {
-        if (!res.ok) throw new Error("file fetch failed");
-        return res.blob();
-      })
-      .then((blob) => URL.createObjectURL(blob));
+    pending = fetchBlobUrl(fileId).catch((err) => {
+      // Evict before propagating so a later render refetches instead of
+      // serving the failure forever, and queue one delayed retry.
+      if (blobUrls.get(fileId) === pending) blobUrls.delete(fileId);
+      scheduleBlobRetry(fileId);
+      throw err;
+    });
     blobUrls.set(fileId, pending);
   }
   return pending;
+}
+
+/** Force-redraw the attachment area of every rendered row showing this
+ * file id. Bypasses the signature check on purpose: the message data did
+ * not change, only the cached fetch result. */
+function refreshAttachmentRows(fileId) {
+  for (const m of messages.values()) {
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    if (!atts.some((a) => a.file_id === fileId)) continue;
+    const e = messageRows.get(m.id);
+    if (!e) continue;
+    e.atts = redrawAttachments(e, atts);
+    e.last.attKey = attachSignature(atts);
+  }
 }
 
 /** One attachment: images inline, audio with controls, anything else as a
@@ -648,6 +704,7 @@ function startStream(list) {
         if (res.status === 401) {
           clearSession();
           stopStream();
+          cancelBlobRetries();
           renderPairing();
           return;
         }
@@ -914,6 +971,7 @@ function renderChat() {
       messages.clear();
       messageRows.clear();
       blobUrls.clear();
+      cancelBlobRetries();
       uploadedFiles.clear();
       latestSeq = 0;
       renderPairing();
@@ -1096,6 +1154,7 @@ document.addEventListener("visibilitychange", () => {
 function startChat() {
   messages.clear();
   messageRows.clear();
+  cancelBlobRetries();
   latestSeq = 0;
   renderChat();
 }
