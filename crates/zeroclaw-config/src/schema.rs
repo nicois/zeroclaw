@@ -18122,11 +18122,6 @@ pub struct WebAppConfig {
     #[tab(Behavior)]
     #[serde(default = "default_webapp_max_upload_bytes")]
     pub max_upload_bytes: u64,
-    /// Messages older than this many days are deleted at startup and daily.
-    /// Default: `90`.
-    #[tab(Behavior)]
-    #[serde(default = "default_webapp_history_days")]
-    pub history_days: u32,
     /// Tools excluded from this channel's tool spec. When set, these tools
     /// are not exposed to the model when responding via this channel.
     #[tab(Behavior)]
@@ -18155,10 +18150,6 @@ fn default_webapp_notification_title() -> String {
 
 fn default_webapp_max_upload_bytes() -> u64 {
     26_214_400
-}
-
-fn default_webapp_history_days() -> u32 {
-    90
 }
 
 impl ChannelConfig for WebAppConfig {

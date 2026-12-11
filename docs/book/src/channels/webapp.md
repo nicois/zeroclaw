@@ -158,5 +158,8 @@ A reverse proxy needs its own upload limit raised to match: nginx's default
 - Push subscriptions are stored per device; revoking a device deletes its
   subscription.
 - Message history lives in a SQLite file under the data directory
-  (`channels/webapp/<alias>.db`) and is pruned after `history_days` (default
-  90). Uploaded files are deleted with the messages that reference them.
+  (`channels/webapp/<alias>.db`). Each message is kept for a retention
+  window (default 24 hours; 1 hour to 7 days, adjustable in the app menu)
+  that starts when the message is first delivered to any device; messages
+  no device has received yet are kept. Uploaded files are deleted with the
+  messages that reference them.

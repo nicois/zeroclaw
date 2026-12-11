@@ -214,7 +214,6 @@ pub struct WebAppChannel {
     tls_key_path: Option<String>,
     allow_plain_http: bool,
     app_dir: Option<PathBuf>,
-    history_days: u32,
     data_dir: PathBuf,
     /// Resolves inbound external peers from canonical state at use time; no
     /// cache (AGENTS.md single-source-of-truth rule).
@@ -248,7 +247,6 @@ impl WebAppChannel {
             tls_key_path: config.tls_key_path.clone(),
             allow_plain_http: config.allow_plain_http,
             app_dir: config.app_dir.as_ref().map(PathBuf::from),
-            history_days: config.history_days,
             data_dir,
             peer_resolver,
             notify: Arc::new(Notify::new()),
@@ -348,7 +346,7 @@ impl Channel for WebAppChannel {
         })?;
 
         let mut store = self.open_store()?;
-        if let Err(err) = store.retain(self.history_days) {
+        if let Err(err) = store.retain() {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -375,12 +373,7 @@ impl Channel for WebAppChannel {
         );
 
         let cancel = self.cancel_token();
-        spawn_retention_sweep(
-            self.data_dir.clone(),
-            self.alias.clone(),
-            self.history_days,
-            cancel.clone(),
-        );
+        spawn_retention_sweep(self.data_dir.clone(), self.alias.clone(), cancel.clone());
 
         let tls = match (&self.tls_cert_path, &self.tls_key_path) {
             (Some(cert_path), Some(key_path)) => Some(serve::TlsCertPaths {
@@ -807,16 +800,13 @@ impl WebAppChannel {
     }
 }
 
-/// Daily retention sweep for a running listener: deletes old messages (and
-/// orphaned files) every [`RETENTION_INTERVAL_SECS`] until cancelled. Uses
-/// its own store handle — rows written by other processes are picked up
-/// because the sweep reads committed state.
-fn spawn_retention_sweep(
-    data_dir: PathBuf,
-    alias: String,
-    history_days: u32,
-    cancel: CancellationToken,
-) {
+/// Daily retention sweep for a running listener: deletes expired messages
+/// (and orphaned files) every [`RETENTION_INTERVAL_SECS`] until cancelled.
+/// Uses its own store handle — rows written by other processes are picked up
+/// because the sweep reads committed state. The window is re-read from the
+/// store each interval, so a change through the API applies without a
+/// restart.
+fn spawn_retention_sweep(data_dir: PathBuf, alias: String, cancel: CancellationToken) {
     zeroclaw_spawn::spawn!(async move {
         let mut store = match store::Store::open(&store::Store::db_path(&data_dir, &alias)) {
             Ok(store) => store,
@@ -836,7 +826,7 @@ fn spawn_retention_sweep(
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(std::time::Duration::from_secs(RETENTION_INTERVAL_SECS)) => {}
             }
-            if let Err(err) = store.retain(history_days) {
+            if let Err(err) = store.retain() {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
