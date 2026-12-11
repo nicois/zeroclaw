@@ -190,6 +190,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .composer textarea {
   flex: 1;
+  min-width: 0;
   resize: none;
   border-radius: 10px;
   border: 1px solid var(--border);
@@ -221,4 +222,21 @@ button:disabled { opacity: 0.5; cursor: default; }
   color: var(--error);
 }
 
-.composer button.send { flex: 0 0 auto; }
+.composer button.send {
+  flex: 0 0 auto;
+  width: auto;   /* not the full-width .primary of the pairing card */
+  margin-top: 0;
+}
+
+.menu .status {
+  padding: 12px 16px;
+  font-size: 13px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.menu .status-heading { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+
+.menu .error, .menu .ok { padding: 0 16px; margin: 8px 0; }
+.menu .error:empty { display: none; }
+.ok { color: #6fcf97; font-size: 14px; }

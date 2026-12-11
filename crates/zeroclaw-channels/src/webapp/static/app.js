@@ -7,6 +7,9 @@
 // Every URL is relative ("api/me", not "/api/me"), so the app works both at
 // the root of its own host and under a reverse-proxy prefix such as /nick/.
 
+(() => {
+// Everything lives inside this function: a top-level `function postMessage`
+// replaced window.postMessage, which browser extensions call.
 "use strict";
 
 const STRINGS = {
@@ -28,6 +31,18 @@ const STRINGS = {
   notificationsBlocked: "Notifications are blocked. Enable them in the browser settings for this site.",
   addToHomeFirst: "Add to Home Screen first, then open the app again.",
   notificationFailed: "Could not enable notifications.",
+  notificationsEnabled: "Notifications are on for this device.",
+  statusHeading: "Status",
+  statusSignedIn: "Signed in as",
+  statusNotifications: "Notifications",
+  statusLive: "Live updates",
+  notifOn: "on",
+  notifOff: "off",
+  notifBlocked: "blocked in browser settings",
+  notifUnsupported: "not supported here",
+  liveConnected: "connected",
+  liveReconnecting: "reconnecting…",
+  liveStopped: "stopped",
   attach: "Attach files",
   recordVoice: "Record a voice message",
   stopRecording: "Stop recording",
@@ -181,6 +196,13 @@ let latestSeq = 0;
 let streamController = null;
 let streamBackoffMs = 1000;
 let streamStopped = true;
+/** Bumped by every start/stop, so a loop left over from before a restart
+ * notices and exits instead of running alongside the new one. */
+let streamGeneration = 0;
+/** When the stream last received anything (data or a ping). */
+let streamLastActivity = 0;
+/** "connected" | "reconnecting" | "stopped", shown in the menu. */
+let streamState = "stopped";
 
 /** The server pings every 25 s. A connection silent for longer than this is
  * presumed dead (common after a phone sleeps) and is reopened. */
@@ -284,7 +306,7 @@ function retryButton(m, list) {
     const fileIds = m.fileIds || [];
     const createdAt = m.created_at;
     messages.delete(m.id);
-    void postMessage(body, fileIds, m.clientMsgId, list, createdAt);
+    void sendChatMessage(body, fileIds, m.clientMsgId, list, createdAt);
   });
   return retry;
 }
@@ -332,6 +354,8 @@ async function syncAll(list) {
 
 function stopStream() {
   streamStopped = true;
+  streamGeneration++;
+  streamState = "stopped";
   if (streamController) {
     streamController.abort();
     streamController = null;
@@ -341,9 +365,12 @@ function stopStream() {
 function startStream(list) {
   streamStopped = false;
   streamBackoffMs = 1000;
+  const generation = ++streamGeneration;
+  const current = () => !streamStopped && generation === streamGeneration;
 
   async function connect() {
-    while (!streamStopped) {
+    while (current()) {
+      streamState = "reconnecting";
       streamController = new AbortController();
       try {
         const res = await fetch("api/stream?after=" + latestSeq, {
@@ -358,6 +385,8 @@ function startStream(list) {
         }
         if (!res.ok || !res.body) throw new Error("stream failed");
         streamBackoffMs = 1000; // a healthy connection resets the backoff
+        streamState = "connected";
+        streamLastActivity = Date.now();
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -366,7 +395,8 @@ function startStream(list) {
         for (;;) {
           const { done, value } = await reader.read();
           clearTimeout(watchdog);
-          if (done) break;
+          if (done || !current()) break;
+          streamLastActivity = Date.now();
           watchdog = setTimeout(() => controller.abort(), STREAM_SILENCE_MS);
           buffer += decoder.decode(value, { stream: true });
           let sep;
@@ -387,10 +417,12 @@ function startStream(list) {
             }
           }
         }
-      } catch {
+      } catch (err) {
         // Aborted (reconnect/logout) or network error: retry with backoff.
+        if (current()) console.warn("live updates: connection lost", err);
       }
-      if (streamStopped) return;
+      if (!current()) return;
+      streamState = "reconnecting";
       await new Promise((resolve) => setTimeout(resolve, streamBackoffMs));
       streamBackoffMs = Math.min(streamBackoffMs * 2, 30000);
     }
@@ -405,7 +437,7 @@ function startStream(list) {
  * failure keep the row with a retry button that reuses the same
  * client_msg_id.
  */
-async function postMessage(text, fileIds, clientMsgId, list, createdAt) {
+async function sendChatMessage(text, fileIds, clientMsgId, list, createdAt) {
   const pendingId = "pending-" + clientMsgId;
   messages.set(pendingId, {
     id: pendingId,
@@ -472,6 +504,7 @@ async function enableNotifications(errorTarget) {
   const fail = (text) => {
     if (errorTarget) errorTarget.textContent = text;
   };
+  if (errorTarget) errorTarget.textContent = "";
   if (
     !("serviceWorker" in navigator) ||
     !("PushManager" in window) ||
@@ -500,12 +533,32 @@ async function enableNotifications(errorTarget) {
       userVisibleOnly: true,
       applicationServerKey: b64urlToBytes(me.vapid_public_key),
     });
-    await api("api/push/subscription", {
+    const res = await api("api/push/subscription", {
       method: "POST",
       body: subscription.toJSON(),
     });
-  } catch {
+    if (!res.ok) throw new Error("subscription refused: HTTP " + res.status);
+    return true;
+  } catch (err) {
+    console.warn("notifications:", err);
     fail(STRINGS.notificationFailed);
+  }
+  return false;
+}
+
+/** What the menu's status block shows for notifications. */
+async function notificationStatus() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) ||
+      typeof Notification === "undefined") {
+    return STRINGS.notifUnsupported;
+  }
+  if (Notification.permission === "denied") return STRINGS.notifBlocked;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const sub = await registration.pushManager.getSubscription();
+    return Notification.permission === "granted" && sub ? STRINGS.notifOn : STRINGS.notifOff;
+  } catch {
+    return STRINGS.notifOff;
   }
 }
 
@@ -530,6 +583,25 @@ function renderChat() {
     }
     menu = el("div", "menu");
     const notifError = el("div", "error");
+    // Status block: who this device is, and whether notifications and live
+    // updates work — the first thing to check when something seems off.
+    const status = el("div", "status");
+    const liveText = {
+      connected: STRINGS.liveConnected,
+      reconnecting: STRINGS.liveReconnecting,
+      stopped: STRINGS.liveStopped,
+    };
+    const notifLine = el("div", null, STRINGS.statusNotifications + ": …");
+    status.append(
+      el("div", "status-heading", STRINGS.statusHeading),
+      el("div", null, STRINGS.statusSignedIn + " " + (user || "?")),
+      notifLine,
+      el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
+    );
+    menu.append(status);
+    void notificationStatus().then((text) => {
+      notifLine.textContent = STRINGS.statusNotifications + ": " + text;
+    });
     // Offer "Enable notifications" unless permission is granted and a
     // subscription already exists.
     void (async () => {
@@ -545,10 +617,18 @@ function renderChat() {
       if (granted && subscribed) return;
       if (!menu) return; // the menu was closed while checking
       const enable = el("button", null, STRINGS.enableNotifications);
-      enable.addEventListener("click", () => {
-        void enableNotifications(notifError);
+      enable.addEventListener("click", async () => {
+        enable.disabled = true;
+        const ok = await enableNotifications(notifError);
+        enable.disabled = false;
+        if (ok) {
+          enable.remove();
+          notifError.className = "ok";
+          notifError.textContent = STRINGS.notificationsEnabled;
+          notifLine.textContent = STRINGS.statusNotifications + ": " + STRINGS.notifOn;
+        }
       });
-      menu.append(enable);
+      menu.insertBefore(enable, notifError);
     })();
     menu.append(notifError);
     const signOut = el("button", null, STRINGS.signOut);
@@ -628,7 +708,7 @@ function renderChat() {
     input.value = "";
     input.style.height = "";
     composerError.textContent = "";
-    void postMessage(text, fileIds, crypto.randomUUID(), list);
+    void sendChatMessage(text, fileIds, crypto.randomUUID(), list);
   }
 
   function submit() {
@@ -737,6 +817,9 @@ let chatList = null;
 // for the watchdog. It resumes from the last seq, so nothing is missed.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !token || !chatList) return;
+  // A live stream pings every 25 s; quiet for longer means it likely died
+  // while hidden (phones sleep). A healthy one is left alone.
+  if (streamState === "connected" && Date.now() - streamLastActivity < 30000) return;
   stopStream();
   startStream(chatList);
 });
@@ -755,3 +838,4 @@ if ("serviceWorker" in navigator) {
 
 if (token) startChat();
 else renderPairing();
+})();
