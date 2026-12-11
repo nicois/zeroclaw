@@ -214,6 +214,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 .attachment { margin-top: 6px; }
 .attachment img { display: block; max-width: 100%; border-radius: 8px; }
 .attachment audio { display: block; width: 100%; max-width: 320px; }
+.attachment video { display: block; max-width: 100%; border-radius: 8px; }
 .download-link { color: inherit; }
 
 .file-input { display: none; }

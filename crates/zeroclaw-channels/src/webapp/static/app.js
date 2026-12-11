@@ -377,8 +377,9 @@ function refreshAttachmentRows(fileId) {
   }
 }
 
-/** One attachment: images inline, audio with controls, anything else as a
- * download link. All via blob: URLs fetched with the auth header. */
+/** One attachment: images inline, audio/video with controls, anything
+ * else as a download link. All via blob: URLs fetched with the auth
+ * header. */
 function attachmentNode(att) {
   const wrap = el("div", "attachment");
   const mime = String(att.mime || "").split(";")[0].trim().toLowerCase();
@@ -390,6 +391,10 @@ function attachmentNode(att) {
   } else if (mime.startsWith("audio/")) {
     node = el("audio");
     node.controls = true;
+  } else if (mime.startsWith("video/")) {
+    node = el("video");
+    node.controls = true;
+    node.playsInline = true;
   } else {
     node = el("a", "download-link", name);
   }
