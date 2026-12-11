@@ -156,6 +156,9 @@ button:disabled { opacity: 0.5; cursor: default; }
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
+  /* Clamp to the row: a non-wrapping <pre> then scrolls inside itself
+     instead of widening the whole message list. */
+  max-width: 100%;
 }
 
 .msg.out .bubble { background: var(--bubble-out); border-bottom-left-radius: 4px; }
