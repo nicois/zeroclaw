@@ -53,6 +53,8 @@ const STRINGS = {
   recordPolicy: "This site server policy forbids the microphone (Permissions-Policy microphone=()). Allow microphone=(self) on the reverse proxy, then retry.",
   speakButton: "Speak this message",
   speakToggle: "Speak replies",
+  stopSpeech: "Stop speaking",
+  silenceLabel: "Stop recording after silence",
   uploadFailed: "Upload failed. Try again.",
   uploadTooLarge: "That file is larger than the server allows.",
   messageTooLong: "Message is too long (16,000 characters max).",
@@ -712,6 +714,8 @@ const ttsSpoken = new Set(); // message ids already queued for speech this sessi
 const ttsQueue = [];
 let ttsCurrentId = null;
 let ttsBootstrapped = false;
+const TTS_BACKOFF_CHARS = 20; // ≈ one second of speech before the pause point
+let ttsSession = null; // {id, chunks, idx, sliceStart, absChar, paused, btn, stopBtn}
 
 /** Prose of a rendered bubble, skipping fenced code blocks. */
 function bubbleProse(bubble) {
@@ -722,6 +726,7 @@ function bubbleProse(bubble) {
 
 function ttsStopAll() {
   ttsQueue.length = 0;
+  if (ttsSession) ttsStopSession();
   ttsCurrentId = null;
   if (ttsAvailable()) window.speechSynthesis.cancel();
   for (const btn of Array.from(document.querySelectorAll(".speak-btn"))) {
@@ -729,18 +734,87 @@ function ttsStopAll() {
   }
 }
 
+/** Split prose into sentence-sized chunks so pause can remember a place. */
+function ttsSplit(text) {
+  const chunks = text.match(/[^.!?]*[.!?]+(?=\s|$)|[^.!?]+$/g);
+  return chunks && chunks.length ? chunks : [text];
+}
+
 function ttsSpeak(id, text, btn) {
   if (!ttsAvailable() || !text) return;
   window.speechSynthesis.cancel();
-  const utter = new window.SpeechSynthesisUtterance(text);
   ttsCurrentId = id;
-  if (btn) btn.textContent = "\u23f9";
+  ttsSession = {
+    id,
+    chunks: ttsSplit(text),
+    idx: 0,
+    sliceStart: 0,
+    absChar: 0,
+    paused: false,
+    btn,
+    stopBtn: null,
+  };
+  if (btn) btn.textContent = "\u23f8";
+  ttsSpeakChunk();
+}
+
+function ttsSpeakChunk() {
+  const s = ttsSession;
+  if (!s) return;
+  const piece = s.chunks[s.idx].slice(s.sliceStart);
+  const utter = new window.SpeechSynthesisUtterance(piece);
+  utter.onboundary = (event) => {
+    if (typeof event.charIndex === "number") {
+      s.absChar = s.sliceStart + event.charIndex;
+    }
+  };
   utter.onend = () => {
-    if (ttsCurrentId === id) ttsCurrentId = null;
-    if (btn) btn.textContent = "\ud83d\udd0a";
-    ttsPump();
+    if (!ttsSession || ttsSession !== s || s.paused) return;
+    s.idx += 1;
+    s.sliceStart = 0;
+    s.absChar = 0;
+    if (s.idx < s.chunks.length) {
+      ttsSpeakChunk();
+      return;
+    }
+    ttsEndSession();
   };
   window.speechSynthesis.speak(utter);
+}
+
+function ttsEndSession() {
+  const s = ttsSession;
+  ttsSession = null;
+  ttsCurrentId = null;
+  if (s && s.btn) s.btn.textContent = "\ud83d\udd0a";
+  if (s && s.stopBtn) s.stopBtn.remove();
+  ttsPump();
+}
+
+function ttsPauseSession() {
+  const s = ttsSession;
+  if (!s || s.paused) return;
+  s.paused = true;
+  window.speechSynthesis.cancel(); // the onend guard skips advancing
+  if (s.btn) s.btn.textContent = "\u25b6";
+}
+
+function ttsResumeSession() {
+  const s = ttsSession;
+  if (!s || !s.paused) return;
+  s.paused = false;
+  // Land about a second before the pause point so nothing is missed.
+  s.sliceStart = Math.max(0, s.absChar - TTS_BACKOFF_CHARS);
+  if (s.btn) s.btn.textContent = "\u23f8";
+  ttsSpeakChunk();
+}
+
+function ttsStopSession() {
+  const s = ttsSession;
+  if (!s) return;
+  s.paused = false;
+  window.speechSynthesis.cancel();
+  ttsEndSession();
 }
 
 function ttsPump() {
@@ -754,20 +828,38 @@ function ttsPump() {
 }
 
 function speakButtonFor(e, m) {
-  const btn = el("button", "meta speak-btn", ttsCurrentId === m.id ? "\u23f9" : "\ud83d\udd0a");
+  const active = ttsSession && ttsSession.id === m.id;
+  const glyph = active ? (ttsSession.paused ? "\u25b6" : "\u23f8") : "\ud83d\udd0a";
+  const btn = el("button", "meta speak-btn", glyph);
   btn.type = "button";
   btn.title = STRINGS.speakButton;
   btn.setAttribute("aria-label", STRINGS.speakButton);
   btn.addEventListener("click", () => {
-    if (ttsCurrentId === m.id) {
-      window.speechSynthesis.cancel();
-      ttsCurrentId = null;
-      btn.textContent = "\ud83d\udd0a";
+    if (ttsSession && ttsSession.id === m.id) {
+      if (ttsSession.paused) ttsResumeSession();
+      else ttsPauseSession();
       return;
     }
-    ttsSpeak(m.id, bubbleProse(e.bubble), btn);
+    const text = bubbleProse(e.bubble);
+    if (!text) return;
+    ttsSpeak(m.id, text, btn);
+    ensureStopBtn(e, m);
   });
   return btn;
+}
+
+/** A \u23f9 beside the speak button while a session runs, so stopping is one tap. */
+function ensureStopBtn(e, m) {
+  if (e.row.querySelector(".stop-btn")) return;
+  const stop = el("button", "meta stop-btn", "\u23f9");
+  stop.type = "button";
+  stop.title = STRINGS.stopSpeech;
+  stop.setAttribute("aria-label", STRINGS.stopSpeech);
+  stop.addEventListener("click", () => {
+    if (ttsSession && ttsSession.id === m.id) ttsStopSession();
+  });
+  e.row.append(stop);
+  if (ttsSession && ttsSession.id === m.id) ttsSession.stopBtn = stop;
 }
 
 /** Queue newly completed assistant replies for speech. The first render
@@ -787,6 +879,63 @@ function ttsMaybeSpeakNew(ordered) {
     ttsQueue.push(m.id);
   }
   ttsPump();
+}
+
+const SILENCE_RMS = 0.02;
+const RECORD_MIN_MS = 800; // ignore the breath at the start of a take
+
+function silenceTimeoutMs() {
+  const secs = parseInt(localStorage.getItem("webapp.silence") || "3", 10);
+  return (Number.isFinite(secs) ? secs : 3) * 1000;
+}
+
+/** Returns a cleanup fn; calls back into recorder.stop() once the mic stays
+ * quiet past the configured timeout. Null when Web Audio is unavailable. */
+function startSilenceWatch(recorder, stream) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  let ctx;
+  try {
+    ctx = new AC();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+    const buf = new Uint8Array(analyser.fftSize);
+    const startedAt = Date.now();
+    let quietSince = null;
+    const timer = window.setInterval(() => {
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      const now = Date.now();
+      if (now - startedAt < RECORD_MIN_MS) {
+        quietSince = null;
+        return;
+      }
+      if (rms < SILENCE_RMS) {
+        if (quietSince === null) quietSince = now;
+        else if (now - quietSince >= silenceTimeoutMs()) {
+          cleanup();
+          recorder.stop();
+        }
+      } else {
+        quietSince = null;
+      }
+    }, 100);
+    const cleanup = () => {
+      window.clearInterval(timer);
+      if (ctx.state !== "closed") void ctx.close();
+    };
+    if (ctx.state === "suspended") void ctx.resume();
+    return cleanup;
+  } catch {
+    return null;
+  }
 }
 
 /** Redraw the small tail under the bubble (time / "sending…", reaction,
@@ -1330,6 +1479,20 @@ function renderChat() {
       ttsRow.append(ttsLabel, ttsCheck);
       menu.append(ttsRow);
     }
+    const silRow = el("div", "menu-retention");
+    const silLabel = el("div", "retention-label", STRINGS.silenceLabel);
+    const silSelect = el("select");
+    [1, 3, 6].forEach((secs) => {
+      const option = el("option", null, String(secs) + " s");
+      option.value = String(secs);
+      silSelect.append(option);
+    });
+    silSelect.value = localStorage.getItem("webapp.silence") || "3";
+    silSelect.addEventListener("change", () => {
+      localStorage.setItem("webapp.silence", silSelect.value);
+    });
+    silRow.append(silLabel, silSelect);
+    menu.append(silRow);
     // Last window the server confirmed; the select reverts to it when a
     // PUT fails.
     let serverHours = 24;
@@ -1575,10 +1738,12 @@ function renderChat() {
       return;
     }
     chunks = [];
+    let silenceWatch = null;
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size) chunks.push(event.data);
     };
     recorder.onstop = () => {
+      if (silenceWatch) silenceWatch();
       stream.getTracks().forEach((track) => track.stop());
       recordBtn.classList.remove("recording");
       recordBtn.textContent = "🎤";
@@ -1596,6 +1761,7 @@ function renderChat() {
     recordBtn.classList.add("recording");
     recordBtn.textContent = "⏹";
     recordBtn.title = STRINGS.stopRecording;
+    silenceWatch = startSilenceWatch(recorder, stream);
   });
 
   sendBtn.addEventListener("click", submit);
