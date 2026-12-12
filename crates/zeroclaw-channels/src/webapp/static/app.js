@@ -710,6 +710,46 @@ function ttsAvailable() {
     typeof window.SpeechSynthesisUtterance === "function";
 }
 
+/** iOS-ish UAs: Safari infers the AVAudioSession category from API calls and
+ * blesses speech synthesis only inside a real gesture. */
+function iosLike() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+let ttsBlessed = false;
+/** Speak one silent utterance inside a tap so iOS lets later programmatic
+ * speaks run; without it the first async speak of the page is denied. */
+function ttsBless() {
+  if (ttsBlessed || !ttsAvailable() || ttsSession) return;
+  ttsBlessed = true;
+  try {
+    const u = new window.SpeechSynthesisUtterance(" ");
+    u.volume = 0;
+    window.speechSynthesis.speak(u);
+  } catch { /* blessing is best-effort */ }
+}
+document.addEventListener("pointerdown", ttsBless, { capture: true });
+
+/** Hint WebKit which audio session we want (iOS 17+); left alone otherwise. */
+function setDriveAudioSession() {
+  try {
+    if (navigator.audioSession) {
+      navigator.audioSession.type = drivingOn() ? "play-and-record" : "playback";
+    }
+  } catch { /* feature is best-effort */ }
+}
+
+/** Open and instantly release the mic in the tap that enabled driving mode:
+ * permission lands and the session settles back to playback before any
+ * auto-speak arrives, instead of clinging to play-and-record after recording. */
+async function primeMicSession() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    for (const track of stream.getTracks()) track.stop();
+  } catch { /* denied or busy: the recorder will ask again */ }
+}
+
 function drivingOn() {
   return localStorage.getItem("webapp.driving") === "on";
 }
@@ -814,7 +854,16 @@ function ttsSpeak(id, text, btn) {
     stopBtn: null,
   };
   if (btn) btn.textContent = "\u23f8";
-  ttsSpeakChunk();
+  // iOS processes cancel() asynchronously; speaking in the same tick can
+  // leave its queue stuck. Give it one beat on iOS-ish UAs.
+  if (iosLike()) {
+    const s = ttsSession;
+    window.setTimeout(() => {
+      if (ttsSession === s) ttsSpeakChunk();
+    }, 120);
+  } else {
+    ttsSpeakChunk();
+  }
 }
 
 function ttsSpeakChunk() {
@@ -1560,8 +1609,11 @@ function renderChat() {
     driveCheck.addEventListener("change", () => {
       localStorage.setItem("webapp.driving", driveCheck.checked ? "on" : "off");
       applyDrivingClass();
-      if (driveCheck.checked) void acquireWakeLock();
-      else releaseWakeLock();
+      setDriveAudioSession();
+      if (driveCheck.checked) {
+        void acquireWakeLock();
+        void primeMicSession();
+      } else releaseWakeLock();
     });
     driveRow.append(driveLabel, driveCheck);
     menu.append(driveRow);
