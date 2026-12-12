@@ -30076,10 +30076,19 @@ BTC is currently around $65,000 based on latest tool output."#
         while std::time::Instant::now() < deadline {
             match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
                 Ok(Ok(value)) => {
+                    // Accept only this test's own wrapper event: sibling tests
+                    // in the binary emit the same message line outside the
+                    // attribution span, and a prefix-only match can latch onto
+                    // one of those and assert against its empty attributes.
                     if value
                         .get("message")
                         .and_then(|v| v.as_str())
                         .is_some_and(|m| m.starts_with("Initializing MCP client"))
+                        && value
+                            .get("zeroclaw")
+                            .and_then(|z| z.get("agent_alias"))
+                            .and_then(|a| a.as_str())
+                            == Some("channel-agent")
                     {
                         assembly_event = Some(value);
                         break;
