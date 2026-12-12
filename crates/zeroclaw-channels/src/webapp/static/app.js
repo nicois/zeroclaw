@@ -55,6 +55,10 @@ const STRINGS = {
   speakToggle: "Speak replies",
   stopSpeech: "Stop speaking",
   silenceLabel: "Stop recording after silence",
+  drivingToggle: "Driving mode",
+  driveTalk: "Tap to talk",
+  driveListening: "Listening…",
+  driveFallbackHint: "Speak, then tap again or stay quiet to send.",
   uploadFailed: "Upload failed. Try again.",
   uploadTooLarge: "That file is larger than the server allows.",
   messageTooLong: "Message is too long (16,000 characters max).",
@@ -706,9 +710,40 @@ function ttsAvailable() {
     typeof window.SpeechSynthesisUtterance === "function";
 }
 
-function ttsEnabled() {
-  return localStorage.getItem("webapp.tts") === "on";
+function drivingOn() {
+  return localStorage.getItem("webapp.driving") === "on";
 }
+
+function ttsEnabled() {
+  // Driving mode forces speech on regardless of the saved preference.
+  return drivingOn() || localStorage.getItem("webapp.tts") === "on";
+}
+
+function applyDrivingClass() {
+  document.body.classList.toggle("driving", drivingOn());
+}
+
+let wakeSentinel = null;
+async function acquireWakeLock() {
+  if (!navigator.wakeLock || wakeSentinel) return;
+  try {
+    wakeSentinel = await navigator.wakeLock.request("screen");
+    wakeSentinel.addEventListener("release", () => {
+      wakeSentinel = null;
+    });
+  } catch {
+    wakeSentinel = null;
+  }
+}
+function releaseWakeLock() {
+  if (!wakeSentinel) return;
+  const sentinel = wakeSentinel;
+  wakeSentinel = null;
+  void sentinel.release();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && drivingOn()) void acquireWakeLock();
+});
 
 const ttsSpoken = new Set(); // message ids already queued for speech this session
 const ttsQueue = [];
@@ -1517,6 +1552,19 @@ function renderChat() {
     });
     silRow.append(silLabel, silSelect);
     menu.append(silRow);
+    const driveRow = el("div", "menu-retention");
+    const driveLabel = el("div", "retention-label", STRINGS.drivingToggle);
+    const driveCheck = document.createElement("input");
+    driveCheck.type = "checkbox";
+    driveCheck.checked = drivingOn();
+    driveCheck.addEventListener("change", () => {
+      localStorage.setItem("webapp.driving", driveCheck.checked ? "on" : "off");
+      applyDrivingClass();
+      if (driveCheck.checked) void acquireWakeLock();
+      else releaseWakeLock();
+    });
+    driveRow.append(driveLabel, driveCheck);
+    menu.append(driveRow);
     // Last window the server confirmed; the select reverts to it when a
     // PUT fails.
     let serverHours = 24;
@@ -1782,6 +1830,7 @@ function renderChat() {
       void sendSelection([new File([blob], "voice-note." + ext, { type: blob.type })]);
     };
     recorder.start();
+    ttsStopAll(); // the mic must never hear the reply
     recordBtn.classList.add("recording");
     recordBtn.textContent = "⏹";
     recordBtn.title = STRINGS.stopRecording;
@@ -1801,6 +1850,73 @@ function renderChat() {
   });
 
   composer.append(fileInput, attachBtn, recordBtn, input, sendBtn);
+  const driveTranscript = el("div", "drive-transcript");
+  driveTranscript.hidden = true;
+  const driveBtn = el("button", "drive-btn", "🎙 " + STRINGS.driveTalk);
+  driveBtn.type = "button";
+  let driveRec = null;
+  let driveFinal = "";
+  const srCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+  driveBtn.addEventListener("click", () => {
+    if (!drivingOn()) return;
+    ttsStopAll(); // the mic must never hear the reply
+    if (srCtor) {
+      if (driveRec) {
+        driveRec.stop(); // onend finalizes and sends
+        return;
+      }
+      driveFinal = "";
+      driveTranscript.textContent = STRINGS.driveListening;
+      driveTranscript.hidden = false;
+      driveBtn.classList.add("drive-listening");
+      driveRec = new srCtor();
+      driveRec.lang = navigator.language || "en-US";
+      driveRec.interimResults = true;
+      driveRec.continuous = false; // the engine ends on silence; onend sends
+      driveRec.onresult = (event) => {
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const res = event.results[i];
+          if (res.isFinal) driveFinal += res[0].transcript;
+          else interim += res[0].transcript;
+        }
+        driveTranscript.textContent =
+          (driveFinal + interim).trim() || STRINGS.driveListening;
+      };
+      const resetDrive = () => {
+        driveRec = null;
+        driveTranscript.hidden = true;
+        driveBtn.classList.remove("drive-listening");
+      };
+      driveRec.onerror = resetDrive;
+      driveRec.onend = () => {
+        resetDrive();
+        const text = driveFinal.trim();
+        if (!text) return;
+        input.value = text;
+        void sendSelection(null);
+        input.value = "";
+      };
+      try {
+        driveRec.start();
+      } catch {
+        resetDrive();
+      }
+      return;
+    }
+    // No SpeechRecognition here: drive the existing recorder instead.
+    if (recorder) {
+      recorder.stop();
+      driveTranscript.hidden = true;
+    } else {
+      driveTranscript.textContent = STRINGS.driveFallbackHint;
+      driveTranscript.hidden = false;
+      recordBtn.click();
+    }
+  });
+  composer.append(driveTranscript, driveBtn);
+  applyDrivingClass();
+  if (drivingOn()) void acquireWakeLock();
   chat.append(composerError, composer);
   app.append(chat);
 
