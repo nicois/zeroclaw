@@ -51,6 +51,8 @@ const STRINGS = {
   recordDenied: "Microphone access is blocked for this site. Allow microphone in the site settings (lock or tune icon in the address bar), then try again.",
   recordNoMic: "No microphone was found on this device.",
   recordPolicy: "This site server policy forbids the microphone (Permissions-Policy microphone=()). Allow microphone=(self) on the reverse proxy, then retry.",
+  speakButton: "Speak this message",
+  speakToggle: "Speak replies",
   uploadFailed: "Upload failed. Try again.",
   uploadTooLarge: "That file is larger than the server allows.",
   messageTooLong: "Message is too long (16,000 characters max).",
@@ -696,6 +698,97 @@ function redrawAttachments(e, atts) {
   return nodes;
 }
 
+/* ---- spoken replies (Web Speech API) ---- */
+function ttsAvailable() {
+  return typeof window !== "undefined" && !!window.speechSynthesis &&
+    typeof window.SpeechSynthesisUtterance === "function";
+}
+
+function ttsEnabled() {
+  return localStorage.getItem("webapp.tts") === "on";
+}
+
+const ttsSpoken = new Set(); // message ids already queued for speech this session
+const ttsQueue = [];
+let ttsCurrentId = null;
+let ttsBootstrapped = false;
+
+/** Prose of a rendered bubble, skipping fenced code blocks. */
+function bubbleProse(bubble) {
+  const clone = bubble.cloneNode(true);
+  for (const node of Array.from(clone.querySelectorAll("pre"))) node.remove();
+  return clone.textContent.replace(/\s+/g, " ").trim();
+}
+
+function ttsStopAll() {
+  ttsQueue.length = 0;
+  ttsCurrentId = null;
+  if (ttsAvailable()) window.speechSynthesis.cancel();
+  for (const btn of Array.from(document.querySelectorAll(".speak-btn"))) {
+    btn.textContent = "\ud83d\udd0a";
+  }
+}
+
+function ttsSpeak(id, text, btn) {
+  if (!ttsAvailable() || !text) return;
+  window.speechSynthesis.cancel();
+  const utter = new window.SpeechSynthesisUtterance(text);
+  ttsCurrentId = id;
+  if (btn) btn.textContent = "\u23f9";
+  utter.onend = () => {
+    if (ttsCurrentId === id) ttsCurrentId = null;
+    if (btn) btn.textContent = "\ud83d\udd0a";
+    ttsPump();
+  };
+  window.speechSynthesis.speak(utter);
+}
+
+function ttsPump() {
+  if (ttsCurrentId !== null) return;
+  const id = ttsQueue.shift();
+  if (id === undefined) return;
+  const entry = messageRows.get(id);
+  const before = ttsCurrentId;
+  ttsSpeak(id, entry ? bubbleProse(entry.bubble) : "", null);
+  if (ttsCurrentId === before) ttsPump(); // empty prose: move to the next
+}
+
+function speakButtonFor(e, m) {
+  const btn = el("button", "meta speak-btn", ttsCurrentId === m.id ? "\u23f9" : "\ud83d\udd0a");
+  btn.type = "button";
+  btn.title = STRINGS.speakButton;
+  btn.setAttribute("aria-label", STRINGS.speakButton);
+  btn.addEventListener("click", () => {
+    if (ttsCurrentId === m.id) {
+      window.speechSynthesis.cancel();
+      ttsCurrentId = null;
+      btn.textContent = "\ud83d\udd0a";
+      return;
+    }
+    ttsSpeak(m.id, bubbleProse(e.bubble), btn);
+  });
+  return btn;
+}
+
+/** Queue newly completed assistant replies for speech. The first render
+ * marks everything seen without queueing, so enabling mid-session never
+ * reads the backlog aloud. */
+function ttsMaybeSpeakNew(ordered) {
+  if (!ttsAvailable() || !ttsEnabled()) return;
+  if (!ttsBootstrapped) {
+    ttsBootstrapped = true;
+    for (const m of ordered) ttsSpoken.add(m.id);
+    return;
+  }
+  for (const m of ordered) {
+    if (m.direction === "in" || m.pending || m.failed || m.reaction) continue;
+    if (typeof m.id !== "number" || ttsSpoken.has(m.id)) continue;
+    ttsSpoken.add(m.id);
+    ttsQueue.push(m.id);
+  }
+  ttsPump();
+}
+
 /** Redraw the small tail under the bubble (time / "sending…", reaction,
  * retry button). These are cheap nodes, so rebuilding them together is
  * simpler than tracking each one. */
@@ -711,6 +804,9 @@ function redrawTail(e, m, list) {
     if (m.failed) {
       if (m.failureReason) e.row.append(el("div", "meta", m.failureReason));
       e.row.append(retryButton(m, list));
+    }
+    if (ttsAvailable() && m.direction !== "in") {
+      e.row.append(speakButtonFor(e, m));
     }
   }
 }
@@ -823,6 +919,7 @@ function renderMessages(list) {
   }
 
   if (stick) list.scrollTop = list.scrollHeight;
+  ttsMaybeSpeakNew(ordered);
 }
 
 async function syncAll(list) {
@@ -1220,6 +1317,19 @@ function renderChat() {
     retentionSelect.value = "24"; // the documented default until GET says otherwise
     retentionRow.append(retentionLabel, retentionSelect);
     menu.append(retentionRow);
+    if (ttsAvailable()) {
+      const ttsRow = el("div", "menu-retention");
+      const ttsLabel = el("div", "retention-label", STRINGS.speakToggle);
+      const ttsCheck = document.createElement("input");
+      ttsCheck.type = "checkbox";
+      ttsCheck.checked = ttsEnabled();
+      ttsCheck.addEventListener("change", () => {
+        localStorage.setItem("webapp.tts", ttsCheck.checked ? "on" : "off");
+        if (!ttsCheck.checked) ttsStopAll();
+      });
+      ttsRow.append(ttsLabel, ttsCheck);
+      menu.append(ttsRow);
+    }
     // Last window the server confirmed; the select reverts to it when a
     // PUT fails.
     let serverHours = 24;
@@ -1400,6 +1510,7 @@ function renderChat() {
   }
 
   function submit() {
+    ttsStopAll(); // sending ends any speech in progress
     void sendSelection(null);
   }
 
