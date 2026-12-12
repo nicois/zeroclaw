@@ -47,6 +47,9 @@ const STRINGS = {
   recordVoice: "Record a voice message",
   stopRecording: "Stop recording",
   recordFailed: "Could not record. Check microphone access.",
+  recordInsecure: "Microphone needs a secure page. Open the https address of this chat and try again.",
+  recordDenied: "Microphone access is blocked for this site. Allow microphone in the site settings (lock or tune icon in the address bar), then try again.",
+  recordNoMic: "No microphone was found on this device.",
   uploadFailed: "Upload failed. Try again.",
   uploadTooLarge: "That file is larger than the server allows.",
   messageTooLong: "Message is too long (16,000 characters max).",
@@ -1418,6 +1421,21 @@ function renderChat() {
     return "";
   }
 
+  /** Why getUserMedia failed, in words the reader can act on. */
+  function micFailureText(err) {
+    if (!window.isSecureContext || !navigator.mediaDevices) {
+      return STRINGS.recordInsecure;
+    }
+    const name = err && err.name ? err.name : "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      return STRINGS.recordDenied;
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+      return STRINGS.recordNoMic;
+    }
+    return STRINGS.recordFailed + " (" + name + ")";
+  }
+
   recordBtn.addEventListener("click", async () => {
     if (recorder) {
       recorder.stop();
@@ -1426,8 +1444,8 @@ function renderChat() {
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      composerError.textContent = STRINGS.recordFailed;
+    } catch (err) {
+      composerError.textContent = micFailureText(err);
       return;
     }
     const type = recorderType();
