@@ -1473,6 +1473,7 @@ function renderChat() {
   async function sendSelection(files) {
     const text = input.value.trim();
     if (!files && !text) return;
+    ttsStopAll(); // an actual send ends any speech in progress
     const fileIds = [];
     if (files && files.length) {
       let uploadReason = null;
@@ -1510,7 +1511,6 @@ function renderChat() {
   }
 
   function submit() {
-    ttsStopAll(); // sending ends any speech in progress
     void sendSelection(null);
   }
 
