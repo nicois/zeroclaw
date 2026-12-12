@@ -179,7 +179,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 .stop-btn { background: none; border: none; padding: 0 2px; margin-left: 2px; cursor: pointer; font-size: 14px; opacity: 0.8; }
 .drive-transcript { min-height: 20px; margin-bottom: 4px; font-size: 14px; color: var(--muted); white-space: pre-wrap; }
 .drive-btn { display: none; }
-body.driving .drive-btn { display: block; width: 100%; min-height: 64px; margin-top: 8px; border: none; border-radius: 12px; background: var(--accent); color: #fff; font-size: 18px; cursor: pointer; }
+body.driving .drive-btn { display: block; width: 100%; min-height: 25vh; margin-top: 8px; border: none; border-radius: 12px; background: var(--accent); color: #fff; font-size: 18px; cursor: pointer; transition: min-height 150ms ease; }
+body.driving .drive-btn.drive-listening { min-height: 64px; }
 body.driving .composer textarea,
 body.driving .composer .attach,
 body.driving .composer .record,

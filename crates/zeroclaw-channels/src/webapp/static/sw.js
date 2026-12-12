@@ -5,7 +5,7 @@
 // the `push` handler at the bottom of this file.
 
 
-const CACHE_NAME = "chat-shell-9"; // bumped 2026-12-12: retires the pre-driving-mode shell from phones
+const CACHE_NAME = "chat-shell-10"; // bumped 2026-12-12: retires the pre-big-talk-button shell from phones
 
 // The app may live under a reverse-proxy prefix (/nick/), so every path is
 // taken relative to this worker's scope.
