@@ -50,6 +50,7 @@ const STRINGS = {
   recordInsecure: "Microphone needs a secure page. Open the https address of this chat and try again.",
   recordDenied: "Microphone access is blocked for this site. Allow microphone in the site settings (lock or tune icon in the address bar), then try again.",
   recordNoMic: "No microphone was found on this device.",
+  recordPolicy: "This site server policy forbids the microphone (Permissions-Policy microphone=()). Allow microphone=(self) on the reverse proxy, then retry.",
   uploadFailed: "Upload failed. Try again.",
   uploadTooLarge: "That file is larger than the server allows.",
   messageTooLong: "Message is too long (16,000 characters max).",
@@ -1425,6 +1426,9 @@ function renderChat() {
   function micFailureText(err) {
     if (!window.isSecureContext || !navigator.mediaDevices) {
       return STRINGS.recordInsecure;
+    }
+    if (document.featurePolicy && !document.featurePolicy.allowsFeature("microphone")) {
+      return STRINGS.recordPolicy;
     }
     const name = err && err.name ? err.name : "";
     if (name === "NotAllowedError" || name === "PermissionDeniedError") {
