@@ -30,6 +30,10 @@ use crate::webapp::{manifest_response, pairing, push, static_asset, store, write
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
 
+/// Preceded onto the agent-side copy of messages sent while the client has
+/// drive mode on: the reply will be spoken to someone who may be driving.
+const DRIVE_MODE_NOTE: &str = "[Drive mode] The user is likely driving right now and will hear your reply read aloud by speech synthesis. Keep responses terse: short plain sentences, no markdown tables, code blocks or long lists unless explicitly asked for.";
+
 /// Upper bound on the app-supplied idempotency key.
 const MAX_CLIENT_MSG_ID_LEN: usize = 128;
 
@@ -468,6 +472,10 @@ struct PostMessagesRequest {
     text: String,
     #[serde(default)]
     file_ids: Vec<String>,
+    /// True while the sending client has drive mode on; steers the reply
+    /// toward spoken length without touching the stored row.
+    #[serde(default)]
+    drive_mode: bool,
 }
 
 #[derive(Serialize)]
@@ -581,13 +589,18 @@ async fn post_messages(
     };
     // The stored row keeps what the user typed; only the agent's copy
     // carries the document lines.
-    let content = if document_lines.is_empty() {
+    let mut content = if document_lines.is_empty() {
         body.text.clone()
     } else if body.text.trim().is_empty() {
         document_lines.join("\n")
     } else {
         format!("{}\n\n{}", body.text, document_lines.join("\n"))
     };
+    // Drive-mode guidance rides only on the agent-side copy; the stored row
+    // keeps exactly what the user typed.
+    if body.drive_mode {
+        content = format!("{DRIVE_MODE_NOTE}\n\n{content}");
+    }
     let msg = ChannelMessage {
         id: id.to_string(),
         sender: auth.user.clone(),
@@ -1633,6 +1646,77 @@ mod tests {
         assert_eq!(long.status(), StatusCode::BAD_REQUEST);
         let long_body: serde_json::Value = long.json().await.expect("json");
         assert_eq!(long_body["error"], "message_too_long");
+    }
+
+    #[tokio::test]
+    async fn drive_mode_note_steers_the_agent_copy_only() {
+        let mut srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "drive-1",
+                "text": "how far",
+                "drive_mode": true,
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert!(
+            msg.content.starts_with(DRIVE_MODE_NOTE),
+            "note must lead the agent copy"
+        );
+        assert!(
+            msg.content.ends_with("how far"),
+            "user text must follow the note"
+        );
+
+        // Without the flag the agent copy is untouched.
+        let plain = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "plain-1",
+                "text": "quiet turn",
+            }))
+            .send()
+            .await
+            .expect("post 2");
+        assert_eq!(plain.status(), StatusCode::OK);
+        let msg2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg2.content, "quiet turn");
+
+        // The stored row keeps the raw text either way.
+        let sync = client
+            .get(srv.url("/api/sync"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("sync");
+        let body: serde_json::Value = sync.json().await.expect("json");
+        let stored: Vec<String> = body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["message"]["body"].as_str().expect("body").to_string())
+            .collect();
+        assert!(
+            stored.iter().any(|t| t == "how far"),
+            "stored copy stays raw"
+        );
+        assert!(stored.iter().all(|t| !t.contains("Drive mode")));
     }
 
     #[tokio::test]

@@ -1301,7 +1301,7 @@ async function sendChatMessage(text, fileIds, clientMsgId, list, createdAt) {
   try {
     const res = await api("api/messages", {
       method: "POST",
-      body: { client_msg_id: clientMsgId, text: text, file_ids: fileIds },
+      body: { client_msg_id: clientMsgId, text: text, file_ids: fileIds, drive_mode: drivingOn() },
     });
     if (res.ok) {
       const data = await res.json();
