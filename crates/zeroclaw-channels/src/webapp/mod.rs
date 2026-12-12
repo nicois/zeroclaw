@@ -31,8 +31,10 @@ use uuid::Uuid;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::schema::WebAppConfig;
 
-/// How often the retention sweep reruns after startup.
-const RETENTION_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// How often the retention sweep reruns after startup. Kept short on
+/// purpose: windows can be as small as an hour, and a daily tick would
+/// leave expired rows on screen for most of a day between restarts.
+const RETENTION_INTERVAL_SECS: u64 = 5 * 60;
 
 /// Per-request limits for Web Push delivery.
 const PUSH_TIMEOUT_SECS: u64 = 15;

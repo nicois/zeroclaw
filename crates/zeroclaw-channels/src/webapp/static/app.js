@@ -791,6 +791,7 @@ let ttsCurrentId = null;
 let ttsBootstrapped = false;
 const TTS_BACKOFF_CHARS = 20; // ≈ one second of speech before the pause point
 let ttsSession = null; // {id, chunks, idx, sliceStart, absChar, paused, btn, stopBtn}
+let retentionHoursCache = null; // last window the server confirmed, across menu opens
 
 /** Prose of a rendered bubble, skipping fenced code blocks. */
 function bubbleProse(bubble) {
@@ -1571,7 +1572,7 @@ function renderChat() {
       option.value = String(hours);
       retentionSelect.append(option);
     });
-    retentionSelect.value = "24"; // the documented default until GET says otherwise
+    retentionSelect.value = String(retentionHoursCache ?? 24); // cached window if known, documented default otherwise
     retentionRow.append(retentionLabel, retentionSelect);
     menu.append(retentionRow);
     if (ttsAvailable()) {
@@ -1619,7 +1620,7 @@ function renderChat() {
     menu.append(driveRow);
     // Last window the server confirmed; the select reverts to it when a
     // PUT fails.
-    let serverHours = 24;
+    let serverHours = retentionHoursCache ?? 24;
     let retentionTouched = false; // a PUT has been issued for this menu instance
     void (async () => {
       let res;
@@ -1640,6 +1641,7 @@ function renderChat() {
       if (!Number.isFinite(hours) || hours <= 0) return;
       if (retentionTouched) return; // a newer PUT supersedes this GET
       serverHours = hours;
+      retentionHoursCache = hours;
       let matched = false;
       for (const option of retentionSelect.options) {
         if (Number(option.value) === hours) {
@@ -1664,6 +1666,7 @@ function renderChat() {
         const res = await api("api/retention", { method: "PUT", body: { hours } });
         if (!res.ok) throw new Error("retention update failed: HTTP " + res.status);
         serverHours = hours;
+        retentionHoursCache = hours;
         closeMenu(); // applied; failures stay open so the inline error is visible
       } catch {
         if (menu && menu.contains(retentionRow)) {
@@ -2077,6 +2080,14 @@ function startChat() {
   cancelBlobRetries();
   latestSeq = 0;
   renderChat();
+  // Warm the retention cache so the menu never opens on a stale default.
+  void api("api/retention")
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const hours = data ? Number(data.hours) : NaN;
+      if (Number.isFinite(hours) && hours > 0) retentionHoursCache = hours;
+    })
+    .catch(() => {});
   // The configured brand title arrives post-login: startChat is the shared
   // entry point for boot-with-token and for in-page pairing completion.
   void api("api/me")
