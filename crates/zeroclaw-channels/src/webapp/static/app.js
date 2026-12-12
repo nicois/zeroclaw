@@ -734,10 +734,34 @@ function ttsStopAll() {
   }
 }
 
-/** Split prose into sentence-sized chunks so pause can remember a place. */
+/** Split prose into sentence-sized chunks so pause can remember a place.
+ * Sentence ends inside brackets or parentheses never split: a chunk always
+ * keeps its bracket groups whole, so voices cannot stumble mid-group. */
 function ttsSplit(text) {
-  const chunks = text.match(/[^.!?]*[.!?]+(?=\s|$)|[^.!?]+$/g);
-  return chunks && chunks.length ? chunks : [text];
+  const chunks = [];
+  let cur = "";
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    cur += ch;
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (".!?".includes(ch) && depth === 0) {
+      let j = i;
+      while (j + 1 < text.length && ".!?".includes(text[j + 1])) {
+        j += 1;
+        cur += text[j];
+      }
+      const next = text[j + 1];
+      if (next === undefined || /\s/.test(next)) {
+        chunks.push(cur.trim());
+        cur = "";
+        i = j;
+      }
+    }
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks.length ? chunks : [text];
 }
 
 function ttsSpeak(id, text, btn) {
