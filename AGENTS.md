@@ -61,6 +61,8 @@ cargo test
 
 Use `./dev/ci.sh all` for full pre-PR validation when the scope warrants it. Docs-only changes use `scripts/ci/docs_quality_gate.sh` and `scripts/ci/docs_links_gate.sh`. Bootstrap script changes add `bash -n install.sh`.
 
+Release and cross builds must keep the webapp channel feature on: `cross build --release --target <triple> --bin zeroclaw --features channel-webapp` (with `CROSS_CONTAINER_ENGINE=podman CROSS_CONTAINER_OPTS="--memory=10g" CARGO_PROFILE_RELEASE_LTO=thin` as usual). The feature is NOT in the Cargo default set; a binary built without it starts fine but silently skips every WebApp channel at runtime (trace line "compiled without `channel-webapp`; skipping WebApp") while systemd still reports active. Before shipping, confirm the fresh binary carries webapp-only code or that a deployed device logs a `listening on` line.
+
 ## Task References
 
 The architecture map routes task-specific documentation. Consult `docs/book/src/contributing/agent-guidelines.md` only for detailed agent examples, risk and stability policy, skill discovery, and protected operational documents. Do not skip a required contract because it is no longer embedded in this bootstrap file.
