@@ -47,6 +47,7 @@ const STRINGS = {
   recordVoice: "Record a voice message",
   stopRecording: "Stop recording",
   recordFailed: "Could not record. Check microphone access.",
+  recordBusy: "Microphone is in use by another app or session. Close other recordings and retry.",
   recordInsecure: "Microphone needs a secure page. Open the https address of this chat and try again.",
   recordDenied: "Microphone access is blocked for this site. Allow microphone in the site settings (lock or tune icon in the address bar), then try again.",
   recordNoMic: "No microphone was found on this device.",
@@ -705,6 +706,7 @@ function redrawAttachments(e, atts) {
 }
 
 /* ---- spoken replies (Web Speech API) ---- */
+let driveMicStop = null;
 function ttsAvailable() {
   return typeof window !== "undefined" && !!window.speechSynthesis &&
     typeof window.SpeechSynthesisUtterance === "function";
@@ -1614,7 +1616,10 @@ function renderChat() {
       if (driveCheck.checked) {
         void acquireWakeLock();
         void primeMicSession();
-      } else releaseWakeLock();
+      } else {
+        releaseWakeLock();
+        driveMicStop?.(); // never leave a recognition session holding the mic
+      }
     });
     driveRow.append(driveLabel, driveCheck);
     menu.append(driveRow);
@@ -1838,6 +1843,10 @@ function renderChat() {
     if (name === "NotFoundError" || name === "DevicesNotFoundError") {
       return STRINGS.recordNoMic;
     }
+    if (name === "NotReadableError") {
+      // held by another session (e.g. a leftover recognition) or an exclusive audio HAL
+      return STRINGS.recordBusy;
+    }
     return STRINGS.recordFailed + " (" + name + ")";
   }
 
@@ -1910,12 +1919,29 @@ function renderChat() {
   const driveBtn = el("button", "drive-btn", "🎙 " + STRINGS.driveTalk);
   driveBtn.type = "button";
   let driveRec = null;
+  let srBroken = false;
+  driveMicStop = () => {
+    if (driveRec) {
+      try { driveRec.abort(); } catch { /* already ended */ }
+      driveRec = null;
+    }
+  };
+  const driveNoSr = () => {
+    if (recorder) {
+      recorder.stop();
+      driveTranscript.hidden = true;
+    } else {
+      driveTranscript.textContent = STRINGS.driveFallbackHint;
+      driveTranscript.hidden = false;
+      recordBtn.click();
+    }
+  };
   let driveFinal = "";
   const srCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
   driveBtn.addEventListener("click", () => {
     if (!drivingOn()) return;
     ttsStopAll(); // the mic must never hear the reply
-    if (srCtor) {
+    if (srCtor && !srBroken) {
       if (driveRec) {
         driveRec.stop(); // onend finalizes and sends
         return;
@@ -1940,10 +1966,19 @@ function renderChat() {
       };
       const resetDrive = () => {
         driveRec = null;
+        driveMicStop = null;
         driveTranscript.hidden = true;
         driveBtn.classList.remove("drive-listening");
       };
-      driveRec.onerror = resetDrive;
+      driveRec.onerror = (event) => {
+        const kind = event && event.error;
+        if (kind === "service-not-allowed" || kind === "network" || kind === "not-allowed" ||
+            kind === "language-not-supported") {
+          srBroken = true; // no usable platform speech service: recorder from here on
+        }
+        resetDrive();
+        if (srBroken) driveNoSr();
+      };
       driveRec.onend = () => {
         resetDrive();
         const text = driveFinal.trim();
@@ -1959,15 +1994,8 @@ function renderChat() {
       }
       return;
     }
-    // No SpeechRecognition here: drive the existing recorder instead.
-    if (recorder) {
-      recorder.stop();
-      driveTranscript.hidden = true;
-    } else {
-      driveTranscript.textContent = STRINGS.driveFallbackHint;
-      driveTranscript.hidden = false;
-      recordBtn.click();
-    }
+    // No SpeechRecognition here (or its service broke): drive the recorder instead.
+    driveNoSr();
   });
   composer.append(driveTranscript, driveBtn);
   applyDrivingClass();
