@@ -141,6 +141,7 @@ hex = "0.4"
 nanohtml2text = "0.2"
 rand = "0.10"
 ring = { version = "0.17", optional = true }
+zeroclaw-tls = { workspace = true, optional = true }
 webpki-roots = { version = "1.0.6", optional = true }
 
 # WhatsApp Web (optional). Registry releases from oxidezap/whatsapp-rust.
@@ -239,6 +240,8 @@ channel-webapp = [
   "dep:mime_guess",
   "dep:rusqlite",
   "dep:ring",
+  "dep:zeroclaw-tls",
+  "dep:tokio-rustls",
   "dep:hyper",
   "dep:hyper-util",
   "dep:tower",

@@ -19218,6 +19218,35 @@ pub struct WebAppConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub notification_preview: bool,
+    /// Serve plain HTTP on a non-loopback `listen_addr`. Only for a reverse
+    /// proxy that terminates TLS and reaches this host over a network you
+    /// trust: on that hop, messages and device tokens travel unencrypted, and
+    /// a copied token works through the proxy until the device is revoked.
+    /// Ignored when TLS paths are set. Default: `false`.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub allow_plain_http: bool,
+    /// PEM certificate chain for TLS. Set together with `tls_key_path`, or
+    /// leave both unset and bind a loopback `listen_addr`.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    /// PEM private key for TLS. Set together with `tls_cert_path`, or leave
+    /// both unset and bind a loopback `listen_addr`.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
+    /// Serve the PWA from this directory instead of the copy embedded in the
+    /// binary. The served file names are fixed, so the directory cannot be
+    /// used for traversal.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub app_dir: Option<String>,
+    /// Maximum size in bytes of one upload through `/api/uploads`.
+    /// Default: `26214400` (25 MiB).
+    #[tab(Behavior)]
+    #[serde(default = "default_webapp_max_upload_bytes")]
+    pub max_upload_bytes: u64,
 }
 
 fn default_webapp_listen_addr() -> String {
@@ -19237,12 +19266,21 @@ impl Default for WebAppConfig {
             reply_queue_depth_max: 0,
             notification_title: default_webapp_notification_title(),
             notification_preview: false,
+            allow_plain_http: false,
+            tls_cert_path: None,
+            tls_key_path: None,
+            app_dir: None,
+            max_upload_bytes: default_webapp_max_upload_bytes(),
         }
     }
 }
 
 fn default_webapp_notification_title() -> String {
     "ZeroClaw".to_string()
+}
+
+fn default_webapp_max_upload_bytes() -> u64 {
+    26_214_400
 }
 
 impl ChannelConfig for WebAppConfig {

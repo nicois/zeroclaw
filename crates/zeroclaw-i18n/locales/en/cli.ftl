@@ -1884,6 +1884,7 @@ cli-webapp-not-configured = webapp.{ $alias } is not configured. Add a [channels
 cli-webapp-pair-invalid-handle = '{ $user }' is not a valid user handle; handles match ^[a-z0-9][a-z0-9_-]{ "{" }0,31{ "}" }$.
 cli-webapp-pair-not-allowed = User '{ $user }' is not allowed on webapp.{ $alias }. Grant access first, e.g. a [peer_groups.webapp_{ $alias }] group with channel = "webapp.{ $alias }" and external_peers including "{ $user }", then re-run this command.
 cli-webapp-pair-enter = Open the web app in a browser (the address you serve it on) and enter this code on the pairing screen.
+cli-webapp-pair-link = Open on the phone: { $url }
 cli-webapp-pair-code = Pairing code: { $code } (valid for 15 minutes)
 cli-webapp-devices-header = Devices for webapp.{ $alias }:
 cli-webapp-devices-empty = No devices have paired yet. Run `zeroclaw channel webapp-pair --alias { $alias } --user <handle>`.

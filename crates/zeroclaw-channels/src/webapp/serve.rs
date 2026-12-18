@@ -1,24 +1,33 @@
-//! Listener for the webapp channel: a plain-HTTP accept loop serving the
+//! Listener for the webapp channel: a plain-or-TLS accept loop serving the
 //! axum router, shaped after the gateway's loop but without its admission
 //! machinery. Stops on the channel's cancellation token.
 //!
-//! TLS is terminated upstream: run the daemon on loopback behind a reverse
-//! proxy, or on a network you trust. This listener speaks plain HTTP only.
+//! Let's Encrypt certificates are replaced every ~60 days: before each
+//! accept, if more than [`CERT_RECHECK_INTERVAL`] passed since the last
+//! check, the cert file's mtime is compared and the acceptor rebuilt on
+//! change. A failed rebuild keeps the old acceptor and logs WARN.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+/// How often to re-stat the certificate files for changes.
+const CERT_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Back off after a failed `accept()` instead of hot-spinning.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// A client that has not finished the TLS handshake by then is dropped, so
+/// half-open connections cannot pile up.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Grace period for in-flight connections after cancellation; SSE streams
 /// end on the same token, so this only bounds straggler requests.
@@ -62,12 +71,53 @@ impl Drop for PeerGuard {
     }
 }
 
-/// Serve `app` on `listener` until `cancel` fires.
-pub async fn serve(listener: TcpListener, app: Router, cancel: CancellationToken) -> Result<()> {
+/// The certificate and key a TLS listener serves with.
+pub struct TlsCertPaths {
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+struct TlsState {
+    paths: TlsCertPaths,
+    acceptor: tokio_rustls::TlsAcceptor,
+    last_check: Instant,
+    last_mtime: Option<SystemTime>,
+}
+
+/// Serve `app` on `listener` until `cancel` fires. With `tls` set, every
+/// connection is wrapped in TLS first; handshake failures are logged at
+/// DEBUG and the connection dropped.
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<TlsCertPaths>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut tls_state = match tls {
+        Some(paths) => {
+            let acceptor = build_acceptor(&paths)?;
+            let last_mtime = file_mtime(&paths.cert_path).ok();
+            Some(TlsState {
+                paths,
+                acceptor,
+                last_check: Instant::now(),
+                last_mtime,
+            })
+        }
+        None => None,
+    };
+
     let mut app = app.into_make_service_with_connect_info::<SocketAddr>();
     let mut connections: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let peer_counts = PeerCounts(Arc::new(Mutex::new(HashMap::new())));
     loop {
+        if let Some(state) = tls_state.as_mut()
+            && state.last_check.elapsed() >= CERT_RECHECK_INTERVAL
+        {
+            state.last_check = Instant::now();
+            reload_certificate(state);
+        }
+
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -120,9 +170,12 @@ pub async fn serve(listener: TcpListener, app: Router, cancel: CancellationToken
                     }
                     continue;
                 }
+                let tls_acceptor = tls_state.as_ref().map(|state| state.acceptor.clone());
                 connections.push(spawn_connection(
                     svc,
                     tcp_stream,
+                    remote_addr,
+                    tls_acceptor,
                     cancel.clone(),
                     PeerGuard(peer_counts.clone(), peer),
                 ));
@@ -144,6 +197,52 @@ pub async fn serve(listener: TcpListener, app: Router, cancel: CancellationToken
     Ok(())
 }
 
+fn build_acceptor(paths: &TlsCertPaths) -> Result<tokio_rustls::TlsAcceptor> {
+    zeroclaw_tls::build_tls_acceptor(&zeroclaw_tls::ServerConfigParams {
+        cert_path: paths.cert_path.clone(),
+        key_path: paths.key_path.clone(),
+        client_auth: None,
+    })
+    .context("failed to build webapp TLS acceptor")
+}
+
+/// Re-stat the cert file; rebuild the acceptor when its mtime changed.
+/// Any failure keeps the previous acceptor.
+fn reload_certificate(state: &mut TlsState) {
+    let Ok(mtime) = file_mtime(&state.paths.cert_path) else {
+        return; // unreadable cert path: keep serving with what we have
+    };
+    if state.last_mtime == Some(mtime) {
+        return;
+    }
+    match build_acceptor(&state.paths) {
+        Ok(acceptor) => {
+            state.acceptor = acceptor;
+            state.last_mtime = Some(mtime);
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "webapp: TLS certificate changed on disk; acceptor rebuilt"
+            );
+        }
+        Err(err) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{err:#}"))})),
+                "webapp: TLS certificate reload failed; keeping the previous acceptor"
+            );
+        }
+    }
+}
+
+fn file_mtime(path: &str) -> Result<SystemTime> {
+    Ok(std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path))?
+        .modified()?)
+}
+
 /// One request through the per-connection service: tower 0.5's `call` takes
 /// `&mut self`, hence the owned, mutable parameter (same shape the gateway's
 /// `serve_while_current` uses).
@@ -161,11 +260,14 @@ where
     tower::Service::call(&mut svc, req).await
 }
 
-/// Serve one connection until it closes, or gracefully on cancellation.
+/// Serve one connection: optional TLS handshake, then the hyper auto
+/// builder. Ends on connection close, or gracefully on cancellation.
 /// Returns the task handle so `serve` can wait out the drain window.
 fn spawn_connection<S>(
     svc: S,
     tcp_stream: tokio::net::TcpStream,
+    remote_addr: SocketAddr,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     cancel: CancellationToken,
     peer_guard: PeerGuard,
 ) -> tokio::task::JoinHandle<()>
@@ -179,38 +281,80 @@ where
         + 'static,
     S::Future: Send,
 {
-    zeroclaw_spawn::spawn!(async move {
-        let _peer_guard = peer_guard;
-        let hyper_svc = hyper::service::service_fn(move |req| {
-            let svc = svc.clone();
-            async move { call_webapp_service(svc, req).await }
-        });
-        let mut builder =
-            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-        {
-            let mut http1 = builder.http1();
-            http1.timer(hyper_util::rt::TokioTimer::new());
-            http1.header_read_timeout(Some(HEADER_READ_TIMEOUT));
-        }
-        let connection =
-            builder.serve_connection(hyper_util::rt::TokioIo::new(tcp_stream), hyper_svc);
-        tokio::pin!(connection);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                connection.as_mut().graceful_shutdown();
-                let _ = tokio::time::timeout(SHUTDOWN_DRAIN, connection).await;
+    // Expanded once per IO type so the TLS and plain streams never have to
+    // unify into one generic (same trick the gateway's loop uses).
+    macro_rules! serve_until_closed {
+        ($io:expr) => {{
+            let hyper_svc = hyper::service::service_fn(move |req| {
+                let svc = svc.clone();
+                async move { call_webapp_service(svc, req).await }
+            });
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            {
+                let mut http1 = builder.http1();
+                http1.timer(hyper_util::rt::TokioTimer::new());
+                http1.header_read_timeout(Some(HEADER_READ_TIMEOUT));
             }
-            served = &mut connection => {
-                if let Err(err) = served {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"error": format!("{err}")})),
-                        "webapp: connection error"
-                    );
+            let connection = builder.serve_connection($io, hyper_svc);
+            tokio::pin!(connection);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, connection).await;
+                }
+                served = &mut connection => {
+                    if let Err(err) = served {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{err}")})),
+                            "webapp: connection error"
+                        );
+                    }
                 }
             }
-        }
-    })
+        }};
+    }
+
+    match tls_acceptor {
+        Some(acceptor) => zeroclaw_spawn::spawn!(async move {
+            let _peer_guard = peer_guard;
+            let accepted =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
+            let tls_stream = match accepted {
+                Ok(Ok(stream)) => stream,
+                // INFO, not DEBUG: behind a reverse proxy a failing
+                // handshake usually means the proxy's TLS settings are
+                // wrong, and that has to be visible in the journal.
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
+                            .with_attrs(::serde_json::json!({"client": remote_addr.to_string()})),
+                        "webapp: TLS handshake timed out; dropping connection"
+                    );
+                    return;
+                }
+                Ok(Err(err)) => {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_attrs(::serde_json::json!({
+                                "client": remote_addr.to_string(),
+                                "error": format!("{err}"),
+                            })),
+                        "webapp: TLS handshake failed; dropping connection (plain HTTP sent to the TLS port, or the client does not trust the certificate?)"
+                    );
+                    return;
+                }
+            };
+            serve_until_closed!(hyper_util::rt::TokioIo::new(tls_stream));
+        }),
+        None => zeroclaw_spawn::spawn!(async move {
+            let _peer_guard = peer_guard;
+            serve_until_closed!(hyper_util::rt::TokioIo::new(tcp_stream));
+        }),
+    }
 }

@@ -14164,6 +14164,7 @@ dependencies = [
  "zeroclaw-runtime",
  "zeroclaw-security",
  "zeroclaw-spawn",
+ "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
 ]

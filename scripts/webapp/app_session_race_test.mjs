@@ -39,6 +39,18 @@ function stubEl() {
     replaceChildren(...nodes) {
       el.children = nodes;
     },
+    // The incremental renderer reconciles rows with insertBefore/remove;
+    // order-preserving enough for the session-race assertions.
+    insertBefore(node, ref) {
+      const i = ref ? el.children.indexOf(ref) : -1;
+      if (i < 0) el.children.push(node);
+      else el.children.splice(i, 0, node);
+      return node;
+    },
+    remove() {},
+    querySelector() {
+      return null;
+    },
     setAttribute() {},
     removeAttribute() {},
     addEventListener() {},
@@ -84,6 +96,10 @@ function loadApp(fetchStub) {
       setItem: (k, v) => store.set(k, String(v)),
       removeItem: (k) => store.delete(k),
     },
+    // Page-lifetime listeners (keyboard viewport, focusin delegation) are
+    // registered at eval time; the sandbox plays the window role here.
+    addEventListener() {},
+    removeEventListener() {},
     location: { pathname: "/", search: "", hash: "" },
     navigator: { userAgent: "node-session-race-test", clipboard: null },
     document: {

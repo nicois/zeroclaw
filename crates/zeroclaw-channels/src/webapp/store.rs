@@ -1,9 +1,10 @@
 //! SQLite storage for the webapp channel.
 //!
 //! One database file per alias (`<data_dir>/channels/webapp/<alias>.db`),
-//! holding paired devices, one-time pairing codes, messages and the
-//! `events` log open apps sync against. All SQL lives in this module;
-//! nothing else in `webapp/` touches the connection.
+//! holding paired devices, one-time pairing codes, push subscriptions,
+//! messages, uploaded files and the `events` log open apps sync against.
+//! All SQL lives in this module; nothing else in `webapp/` touches the
+//! connection.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -64,11 +65,22 @@ CREATE TABLE IF NOT EXISTS messages (
   user          TEXT NOT NULL,
   direction     TEXT NOT NULL CHECK (direction IN ('in','out')),
   body          TEXT NOT NULL,
+  attachments   TEXT NOT NULL DEFAULT '[]',
   reaction      TEXT,
   client_msg_id TEXT,
   created_at    INTEGER NOT NULL,
   first_seen_at INTEGER,
   UNIQUE (user, client_msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS files (
+  id         TEXT PRIMARY KEY,
+  user       TEXT NOT NULL,
+  path       TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  mime       TEXT NOT NULL,
+  size       INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -78,7 +90,6 @@ CREATE TABLE IF NOT EXISTS events (
   message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS events_user_seq ON events(user, seq);
-CREATE UNIQUE INDEX IF NOT EXISTS events_message_msg ON events(message_id) WHERE kind = 'message';
 ";
 
 /// Current unix time in milliseconds.
@@ -102,7 +113,6 @@ pub struct Device {
     pub revoked_at: Option<i64>,
 }
 
-/// One `events` row joined with its message — the shape `/api/sync` serves.
 #[derive(Debug, Clone)]
 pub struct PushSubscription {
     pub device_id: String,
@@ -112,12 +122,27 @@ pub struct PushSubscription {
 }
 
 #[derive(Debug, Clone)]
+pub struct StoredFile {
+    pub id: String,
+    pub user: String,
+    pub path: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub created_at: i64,
+}
+
+/// One `events` row joined with its message — the shape `/api/sync` serves.
+
+#[derive(Debug, Clone)]
 pub struct SyncEvent {
     pub seq: i64,
     pub kind: String,
     pub message_id: i64,
     pub direction: String,
     pub body: String,
+    /// JSON array exactly as stored in `messages.attachments`.
+    pub attachments: String,
     pub reaction: Option<String>,
     pub created_at: i64,
 }
@@ -142,11 +167,11 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
-            make_private_dir(parent)?;
+            make_private_dir(parent);
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open webapp store {}", path.display()))?;
-        make_private_file(path)?;
+        make_private_file(path);
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;",
         )
@@ -249,8 +274,6 @@ impl Store {
             .context("failed to look up webapp device")
     }
 
-    /// The non-revoked device with id `id`, if any. Open streams re-check
-    /// this each poll tick so revocation cuts them off.
     pub fn active_device_by_id(&self, id: &str) -> Result<Option<Device>> {
         self.conn
             .query_row(
@@ -273,7 +296,8 @@ impl Store {
         Ok(())
     }
 
-    /// Revoke a device. Returns whether a device was actually revoked.
+    /// Revoke a device and drop its push subscription. Returns whether a
+    /// device was actually revoked.
     pub fn revoke_device(&self, id: &str) -> Result<bool> {
         let changed = self
             .conn
@@ -282,6 +306,14 @@ impl Store {
                 params![id, now_millis()],
             )
             .context("failed to revoke webapp device")?;
+        if changed > 0 {
+            self.conn
+                .execute(
+                    "DELETE FROM push_subscriptions WHERE device_id = ?1",
+                    params![id],
+                )
+                .context("failed to drop push subscription of revoked device")?;
+        }
         Ok(changed > 0)
     }
 
@@ -404,9 +436,7 @@ impl Store {
 
     // ── messages ──────────────────────────────────────────────────
 
-    /// Insert an inbound message row. Its `events` row is added later by
-    /// `publish_inbound_message`, so a send that fails before reaching the
-    /// agent never becomes visible to open clients.
+    /// Insert an inbound message plus its `events` row in one transaction.
     /// A repeated `client_msg_id` returns the existing id with `created =
     /// false` and inserts nothing.
     pub fn insert_inbound_message(
@@ -414,6 +444,7 @@ impl Store {
         user: &str,
         body: &str,
         client_msg_id: &str,
+        attachments_json: &str,
     ) -> Result<(i64, bool)> {
         let tx = self
             .conn
@@ -431,45 +462,33 @@ impl Store {
             return Ok((existing, false));
         }
         tx.execute(
-            "INSERT INTO messages (user, direction, body, client_msg_id, created_at)
-             VALUES (?1, 'in', ?2, ?3, ?4)",
-            params![user, body, client_msg_id, now_millis()],
+            "INSERT INTO messages (user, direction, body, attachments, client_msg_id, created_at)
+             VALUES (?1, 'in', ?2, ?3, ?4, ?5)",
+            params![user, body, attachments_json, client_msg_id, now_millis()],
         )
         .context("failed to insert inbound webapp message")?;
         let id = tx.last_insert_rowid();
+        insert_event(&tx, user, "message", id)?;
         tx.commit()
             .context("failed to commit inbound webapp message")?;
         Ok((id, true))
     }
 
-    /// Make an inserted inbound message visible to sync and live streams.
-    /// Idempotent: a repeated call adds no second event, so a client retrying
-    /// a send whose publish failed completes history without duplicates.
-    pub fn publish_inbound_message(&mut self, user: &str, id: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO events (user, kind, message_id)
-             SELECT ?1, 'message', ?2
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM events WHERE message_id = ?2 AND kind = 'message')",
-            params![user, id],
-        )
-        .context("failed to insert webapp event")?;
-        tx.commit()
-            .context("failed to commit inbound webapp message publish")?;
-        Ok(())
-    }
-
     /// Insert an outbound message plus its `events` row in one transaction.
-    pub fn insert_outbound_message(&mut self, user: &str, body: &str) -> Result<i64> {
+    pub fn insert_outbound_message(
+        &mut self,
+        user: &str,
+        body: &str,
+        attachments_json: &str,
+    ) -> Result<i64> {
         let tx = self
             .conn
             .transaction()
             .context("failed to begin webapp message transaction")?;
         tx.execute(
-            "INSERT INTO messages (user, direction, body, created_at)
-             VALUES (?1, 'out', ?2, ?3)",
-            params![user, body, now_millis()],
+            "INSERT INTO messages (user, direction, body, attachments, created_at)
+             VALUES (?1, 'out', ?2, ?3, ?4)",
+            params![user, body, attachments_json, now_millis()],
         )
         .context("failed to insert outbound webapp message")?;
         let id = tx.last_insert_rowid();
@@ -510,19 +529,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Remove a stored inbound message and its events, so a send that never
-    /// reached the agent can be retried under the same `client_msg_id`.
-    pub fn delete_inbound_message(&mut self, id: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM events WHERE message_id = ?1", params![id])
-            .context("failed to delete webapp message events")?;
-        tx.execute("DELETE FROM messages WHERE id = ?1", params![id])
-            .context("failed to delete webapp message")?;
-        tx.commit()
-            .context("failed to commit webapp message delete")?;
-        Ok(())
-    }
-
     // ── events / sync ─────────────────────────────────────────────
 
     /// Events for one user after `after_seq`, oldest first, capped at `limit`.
@@ -530,7 +536,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT e.seq, e.kind, m.id, m.direction, m.body,
+                "SELECT e.seq, e.kind, m.id, m.direction, m.body, m.attachments,
                         m.reaction, m.created_at
                  FROM events e
                  JOIN messages m ON m.id = e.message_id
@@ -547,8 +553,9 @@ impl Store {
                     message_id: row.get(2)?,
                     direction: row.get(3)?,
                     body: row.get(4)?,
-                    reaction: row.get(5)?,
-                    created_at: row.get(6)?,
+                    attachments: row.get(5)?,
+                    reaction: row.get(6)?,
+                    created_at: row.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -566,6 +573,50 @@ impl Store {
             )
             .context("failed to read latest webapp event seq")
     }
+
+    // ── files ─────────────────────────────────────────────────────
+
+    pub fn insert_file(
+        &self,
+        user: &str,
+        path: &str,
+        name: &str,
+        mime: &str,
+        size: i64,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        self.conn
+            .execute(
+                "INSERT INTO files (id, user, path, name, mime, size, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, user, path, name, mime, size, now_millis()],
+            )
+            .context("failed to insert webapp file row")?;
+        Ok(id)
+    }
+
+    pub fn get_file(&self, id: &str) -> Result<Option<StoredFile>> {
+        self.conn
+            .query_row(
+                "SELECT id, user, path, name, mime, size, created_at
+                 FROM files WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(StoredFile {
+                        id: row.get(0)?,
+                        user: row.get(1)?,
+                        path: row.get(2)?,
+                        name: row.get(3)?,
+                        mime: row.get(4)?,
+                        size: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .context("failed to look up webapp file")
+    }
+
     // ── retention ─────────────────────────────────────────────────
 
     /// The channel's retention window in hours: the stored setting clamped
@@ -624,17 +675,45 @@ impl Store {
 
     /// Delete messages whose retention clock expired — rows whose
     /// `first_seen_at` is older than the configured window (their events
-    /// cascade). Messages never delivered to any client (`first_seen_at`
-    /// NULL) are kept: the clock starts at first delivery, so undelivered
-    /// rows wait indefinitely.
+    /// cascade) — plus file rows, and the files on disk, that no remaining
+    /// message references and that are older than the window. Messages never
+    /// delivered to any client (`first_seen_at` NULL) are kept: the clock
+    /// starts at first delivery, so undelivered rows wait indefinitely.
     pub fn retain(&mut self) -> Result<()> {
         let cutoff = now_millis().saturating_sub(self.retention_hours()?.saturating_mul(3_600_000));
-        self.conn
-            .execute(
-                "DELETE FROM messages WHERE first_seen_at IS NOT NULL AND first_seen_at < ?1",
-                params![cutoff],
-            )
-            .context("failed to purge expired webapp messages")?;
+        let tx = self
+            .conn
+            .transaction()
+            .context("failed to begin webapp retention transaction")?;
+        tx.execute(
+            "DELETE FROM messages WHERE first_seen_at IS NOT NULL AND first_seen_at < ?1",
+            params![cutoff],
+        )
+        .context("failed to purge expired webapp messages")?;
+        let referenced = "SELECT json_extract(je.value, '$.id') \
+                          FROM messages m, json_each(m.attachments) je";
+        let orphan_paths: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT path FROM files WHERE created_at < ?1 \
+                     AND id NOT IN ({referenced})"
+                ))
+                .context("failed to prepare webapp orphan file query")?;
+            stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("failed to read orphan webapp files")?
+        };
+        tx.execute(
+            &format!("DELETE FROM files WHERE created_at < ?1 AND id NOT IN ({referenced})"),
+            params![cutoff],
+        )
+        .context("failed to purge old webapp file rows")?;
+        tx.commit().context("failed to commit webapp retention")?;
+        for path in orphan_paths {
+            // Best effort: a file that cannot be removed leaves only disk
+            // usage behind; the row is already gone.
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(())
     }
 }
@@ -665,30 +744,22 @@ fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
 }
 
 #[cfg(unix)]
-fn make_private_dir(dir: &Path) -> Result<()> {
+fn make_private_dir(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("failed to chmod directory {}", dir.display()))?;
-    Ok(())
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
 
 #[cfg(unix)]
-fn make_private_file(file: &Path) -> Result<()> {
+fn make_private_file(file: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod file {}", file.display()))?;
-    Ok(())
+    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
 }
 
 #[cfg(not(unix))]
-fn make_private_dir(_dir: &Path) -> Result<()> {
-    Ok(())
-}
+fn make_private_dir(_dir: &Path) {}
 
 #[cfg(not(unix))]
-fn make_private_file(_file: &Path) -> Result<()> {
-    Ok(())
-}
+fn make_private_file(_file: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -716,38 +787,27 @@ mod tests {
     fn insert_message_writes_event_atomically() {
         let (_dir, mut store) = temp_store();
         let (id, created) = store
-            .insert_inbound_message("alex", "hi", "c1")
+            .insert_inbound_message("alex", "hi", "c1", "[]")
             .expect("insert");
         assert!(created);
-        // Nothing is visible until the handoff publishes the message.
-        assert_eq!(store.sync_events("alex", 0, 10).expect("sync").len(), 0);
-        store.publish_inbound_message("alex", id).expect("publish");
         let events = store.sync_events("alex", 0, 10).expect("sync");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].message_id, id);
         assert_eq!(events[0].kind, "message");
-        // Republishing completes history without duplicating the event.
-        store
-            .publish_inbound_message("alex", id)
-            .expect("republish");
-        assert_eq!(store.sync_events("alex", 0, 10).expect("sync").len(), 1);
     }
 
     #[test]
     fn client_msg_id_is_idempotent() {
         let (_dir, mut store) = temp_store();
         let (first, created) = store
-            .insert_inbound_message("alex", "hi", "same")
+            .insert_inbound_message("alex", "hi", "same", "[]")
             .expect("first insert");
         assert!(created);
         let (second, created) = store
-            .insert_inbound_message("alex", "hi", "same")
+            .insert_inbound_message("alex", "hi", "same", "[]")
             .expect("replay insert");
         assert!(!created);
         assert_eq!(first, second);
-        store
-            .publish_inbound_message("alex", first)
-            .expect("publish");
         // The replay added no event.
         assert_eq!(store.sync_events("alex", 0, 10).expect("sync").len(), 1);
     }
@@ -756,10 +816,10 @@ mod tests {
     fn reaction_targets_only_inbound_messages() {
         let (_dir, mut store) = temp_store();
         let (in_id, _) = store
-            .insert_inbound_message("alex", "hi", "c1")
+            .insert_inbound_message("alex", "hi", "c1", "[]")
             .expect("inbound");
         let out_id = store
-            .insert_outbound_message("alex", "yo")
+            .insert_outbound_message("alex", "yo", "[]")
             .expect("outbound");
         assert!(store.set_reaction(in_id, Some("🤔")).expect("set"));
         assert!(
@@ -808,6 +868,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retention_deletes_old_rows_and_unreferenced_files() {
+        let (dir, mut store) = temp_store();
+        let (old_id, _) = store
+            .insert_inbound_message("alex", "ancient", "c1", "[]")
+            .expect("old message");
+        // Age the message past any window and start its clock long ago:
+        // retention counts from first delivery, not creation.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET created_at = 1, first_seen_at = 1 WHERE id = ?1",
+                params![old_id],
+            )
+            .expect("age message");
+        // An unreferenced old file and a referenced recent one.
+        let orphan = dir.path().join("orphan.bin");
+        std::fs::write(&orphan, b"x").expect("write orphan");
+        store
+            .insert_file(
+                "alex",
+                orphan.to_str().expect("utf8"),
+                "orphan.bin",
+                "application/octet-stream",
+                1,
+            )
+            .expect("orphan row");
+        store
+            .conn
+            .execute("UPDATE files SET created_at = 1", [])
+            .expect("age file");
+        let keep = dir.path().join("keep.bin");
+        std::fs::write(&keep, b"y").expect("write keep");
+        let keep_id = store
+            .insert_file(
+                "alex",
+                keep.to_str().expect("utf8"),
+                "keep.bin",
+                "image/png",
+                1,
+            )
+            .expect("keep row");
+        store
+            .insert_inbound_message("alex", "look", "c2", &format!(r#"[{{"id":"{keep_id}"}}]"#))
+            .expect("message referencing file");
+        // The reference message is recent and never delivered, so it and
+        // its file survive regardless; the ancient one is gone.
+        store.retain().expect("retain");
+        assert!(store.get_file(&keep_id).expect("get").is_some());
+        assert!(!orphan.exists());
+        // The ancient message is gone with its event; only the recent one
+        // referencing the kept file remains.
+        let events = store.sync_events("alex", 0, 100).expect("sync");
+        assert!(events.iter().all(|e| e.message_id != old_id));
+        assert_eq!(events.len(), 1);
+    }
+
     fn first_seen_of(store: &Store, id: i64) -> Option<i64> {
         store
             .conn
@@ -823,7 +940,7 @@ mod tests {
     fn first_seen_anchor_is_set_once() {
         let (_dir, mut store) = temp_store();
         let (id, _) = store
-            .insert_inbound_message("alex", "hi", "c1")
+            .insert_inbound_message("alex", "hi", "c1", "[]")
             .expect("insert");
         // Undelivered rows carry no anchor.
         assert_eq!(first_seen_of(&store, id), None);
@@ -849,19 +966,11 @@ mod tests {
     fn retain_prunes_expired_anchors_and_keeps_undelivered_rows() {
         let (_dir, mut store) = temp_store();
         let (delivered, _) = store
-            .insert_inbound_message("alex", "seen", "c1")
+            .insert_inbound_message("alex", "seen", "c1", "[]")
             .expect("delivered");
         let (never, _) = store
-            .insert_inbound_message("alex", "never seen", "c2")
+            .insert_inbound_message("alex", "never seen", "c2", "[]")
             .expect("never");
-        // Core publishes an inbound message's sync event only after the
-        // agent handoff; both rows stand in for delivered history here.
-        store
-            .publish_inbound_message("alex", delivered)
-            .expect("publish");
-        store
-            .publish_inbound_message("alex", never)
-            .expect("publish");
         // Both predate any window by created_at, but only the delivered one
         // has its clock started — and that clock expired long ago.
         store
@@ -927,8 +1036,8 @@ mod tests {
             let conn = Connection::open(&path).expect("open pre-migration db");
             conn.execute_batch(&old_schema).expect("old schema");
             conn.execute(
-                "INSERT INTO messages (user, direction, body, created_at)
-                 VALUES ('alex', 'in', 'ancient', 1)",
+                "INSERT INTO messages (user, direction, body, attachments, created_at)
+                 VALUES ('alex', 'in', 'ancient', '[]', 1)",
                 [],
             )
             .expect("seed message");

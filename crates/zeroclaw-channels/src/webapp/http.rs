@@ -3,14 +3,16 @@
 //! Every `/api/*` response is JSON; error bodies are `{"error": "<key>"}`.
 //! Security headers ride on every response. Message text is never logged.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{FromRequestParts, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
@@ -19,19 +21,28 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio_util::sync::CancellationToken;
 
 use zeroclaw_api::channel::ChannelMessage;
+use zeroclaw_api::media::MediaAttachment;
 
-use crate::webapp::{manifest_response, pairing, push, static_asset, store};
+use crate::webapp::{manifest_response, pairing, push, static_asset, store, write_workspace_file};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
 
+/// Preceded onto the agent-side copy of messages sent while the client has
+/// drive mode on: the reply will be spoken to someone who may be driving.
+const DRIVE_MODE_NOTE: &str = "[Drive mode] The user is likely driving right now and will hear your reply read aloud by speech synthesis. Keep responses terse: short plain sentences, no markdown tables, code blocks or long lists unless explicitly asked for.";
+
 /// Upper bound on the app-supplied idempotency key.
 const MAX_CLIENT_MSG_ID_LEN: usize = 128;
 
-/// JSON request bodies beyond this are rejected.
+/// Upper bound on `file_ids` per message, so one message cannot pull an
+/// unbounded number of files into memory.
+const MAX_FILES_PER_MESSAGE: usize = 10;
+
+/// JSON request bodies beyond this are rejected (uploads get their own,
+/// larger limit).
 const JSON_BODY_LIMIT: usize = 64 * 1024;
 
 /// `last_seen_at` is refreshed at most this often per device.
@@ -54,13 +65,18 @@ pub struct AppState {
     /// instances build no router, so nothing sends through a `None` here.
     pub tx: Option<mpsc::Sender<ChannelMessage>>,
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    pub public_url: String,
+    pub app_dir: Option<PathBuf>,
     /// Woken whenever this process writes rows, so open streams update
     /// without waiting for the poll tick.
     pub notify: Arc<Notify>,
+    /// Devices with an open `/api/stream` in this process; Web Push skips
+    /// them. Empty for one-shot instances.
+    pub connected: ConnectedDevices,
     pub pair_limiter: Arc<pairing::PairRateLimiter>,
-    /// Cancels every live-update stream on shutdown, the same token the
-    /// listener drains on.
-    pub cancel: CancellationToken,
+    /// Where `/api/uploads` writes: the owning agent's workspace.
+    pub workspace: PathBuf,
+    pub max_upload_bytes: u64,
 }
 
 /// Build the full router. `serve.rs` serves it with connect-info so the
@@ -77,6 +93,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pair", post(post_pair))
         .route("/api/me", get(get_me))
         .route("/api/messages", post(post_messages))
+        .route("/api/uploads", post(post_upload))
+        .route("/api/files/{id}", get(get_file))
         .route("/api/sync", get(get_sync))
         .route("/api/stream", get(get_stream))
         .route("/api/retention", get(get_retention).put(put_retention))
@@ -120,21 +138,8 @@ fn log_server_error(err: &anyhow::Error, what: &str) {
     );
 }
 
-/// Publish a stored message's history event, turning a storage failure into
-/// a 500 so a client retrying the same client_msg_id can complete it.
-async fn publish_history(state: &AppState, user: &str, id: i64) -> Option<Response> {
-    let mut store = state.store.lock().await;
-    match store.publish_inbound_message(user, id) {
-        Ok(()) => None,
-        Err(err) => {
-            log_server_error(&err.context("webapp: publish failed"), "messages");
-            Some(internal())
-        }
-    }
-}
-
 /// One diagnostic line at INFO (the level the journal keeps by default).
-/// Never pass message text, tokens or codes.
+/// Never pass message text, tokens, codes or full push endpoints.
 fn note(action: ::zeroclaw_log::Action, attrs: serde_json::Value, message: &str) {
     ::zeroclaw_log::record!(
         INFO,
@@ -143,10 +148,19 @@ fn note(action: ::zeroclaw_log::Action, attrs: serde_json::Value, message: &str)
     );
 }
 
+/// The host of a push endpoint: enough to tell Google from Apple from
+/// Mozilla without logging the endpoint, which is a capability.
+fn endpoint_host(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
+}
+
 // ── security headers ─────────────────────────────────────────────
 
-const CSP: &str = "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
-base-uri 'none'";
+const CSP: &str = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; \
+connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
@@ -249,7 +263,6 @@ impl FromRequestParts<AppState> for AuthDevice {
             let store = state.store.lock().await;
             if let Err(err) = store.touch_device_last_seen(&device.id, now) {
                 log_server_error(&err.context("webapp: last_seen touch failed"), "auth");
-                return Err(internal());
             }
         }
         Ok(AuthDevice {
@@ -259,15 +272,16 @@ impl FromRequestParts<AppState> for AuthDevice {
     }
 }
 
-// ── static chat page files ───────────────────────────────────────
+// ── static PWA files ─────────────────────────────────────────────
 
 async fn static_response(state: &AppState, name: &str) -> Response {
     // The manifest is config-derived, not content: its title comes from
-    // `notification_title`, so it is always generated here.
+    // `notification_title`, so it is always generated here and the override
+    // dir must not be able to shadow it.
     if name == "manifest.webmanifest" {
         return manifest_response(&state.title);
     }
-    match static_asset(name) {
+    match static_asset(state.app_dir.as_deref(), name) {
         Some(response) => response,
         None => not_found().await,
     }
@@ -298,7 +312,7 @@ async fn get_icon(State(state): State<AppState>) -> Response {
 }
 
 /// Unauthenticated liveness check for whoever wires up a reverse proxy:
-/// `curl http://<host>/<prefix>/api/health`. Reveals nothing else.
+/// `curl https://<host>/<prefix>/api/health`. Reveals nothing else.
 async fn get_health() -> Response {
     Json(serde_json::json!({ "status": "ok" })).into_response()
 }
@@ -401,6 +415,17 @@ async fn post_pair(
 /// saved name reaches the operator's terminal via webapp-devices, so ANSI
 /// sequences or embedded newlines must not survive storage), then trimmed,
 /// capped at 64 chars on a char boundary, with a fallback for empty input.
+/// Whether the media pipeline leaves this attachment unhandled, so the agent
+/// needs a `[Document: ...]` line to reach it.
+fn attachment_needs_document_marker(media: &MediaAttachment) -> bool {
+    use zeroclaw_api::media::MediaKind;
+    match media.kind() {
+        MediaKind::Audio | MediaKind::Video => false,
+        MediaKind::Image => media.provider_loadable_image_mime().is_none(),
+        _ => true,
+    }
+}
+
 fn sanitize_device_name(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
@@ -450,6 +475,12 @@ async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
 struct PostMessagesRequest {
     client_msg_id: String,
     text: String,
+    #[serde(default)]
+    file_ids: Vec<String>,
+    /// True while the sending client has drive mode on; steers the reply
+    /// toward spoken length without touching the stored row.
+    #[serde(default)]
+    drive_mode: bool,
 }
 
 #[derive(Serialize)]
@@ -466,15 +497,78 @@ async fn post_messages(
     if client_msg_id.is_empty() || client_msg_id.len() > MAX_CLIENT_MSG_ID_LEN {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if body.text.is_empty() {
+    if body.text.is_empty() && body.file_ids.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if body.file_ids.len() > MAX_FILES_PER_MESSAGE {
         return api_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     if body.text.chars().count() > MAX_TEXT_CHARS {
         return api_error(StatusCode::BAD_REQUEST, "message_too_long");
     }
+    // Resolve the attachments first: an unknown or foreign id fails the
+    // whole request, and the message row is only written once every file
+    // is in hand.
+    let rows = {
+        let store = state.store.lock().await;
+        let mut rows = Vec::with_capacity(body.file_ids.len());
+        for file_id in &body.file_ids {
+            match store.get_file(file_id) {
+                Ok(Some(file)) if file.user == auth.user => rows.push((file_id.clone(), file)),
+                // Unknown id or someone else's file: identical answer, so
+                // the route does not reveal which ids exist.
+                Ok(_) => return api_error(StatusCode::BAD_REQUEST, "bad_file_id"),
+                Err(err) => {
+                    log_server_error(&err.context("webapp: file lookup failed"), "messages");
+                    return internal();
+                }
+            }
+        }
+        rows
+    };
+    let mut medias = Vec::with_capacity(rows.len());
+    let mut entries = Vec::with_capacity(rows.len());
+    // `[Document: name] path` lines for the agent, one per attachment the
+    // media pipeline has no handler for.
+    let mut document_lines = Vec::new();
+    for (file_id, file) in &rows {
+        // Read outside the store lock: a large file must not stall it.
+        let data = match std::fs::read(&file.path) {
+            Ok(data) => data,
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "bad_file_id"),
+        };
+        let mut media = MediaAttachment {
+            file_name: file.name.clone(),
+            data,
+            mime_type: Some(file.mime.clone()),
+            marker: None,
+        };
+        // Audio, video and loadable images go to the media pipeline, which
+        // transcribes or inlines them. Anything else (a PDF, a spreadsheet,
+        // an image format the provider cannot load) would reach the agent as
+        // nothing at all, so the agent gets the saved file's path, as the
+        // Telegram and Signal channels give it. The file already sits in the
+        // agent's workspace, under `webapp_files/`, with a marker-safe name.
+        if attachment_needs_document_marker(&media) {
+            let target = file.path.clone();
+            document_lines.push(format!("[Document: {}] {target}", file.name));
+            media.marker = Some(zeroclaw_api::media::RenderedMarker {
+                target,
+                kind: zeroclaw_api::media::MarkerKind::Document,
+            });
+        }
+        medias.push(media);
+        entries.push(serde_json::json!({
+            "file_id": file_id,
+            "name": file.name,
+            "mime": file.mime,
+        }));
+    }
+    let attachments_json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
     let (id, created) = {
         let mut store = state.store.lock().await;
-        match store.insert_inbound_message(&auth.user, &body.text, client_msg_id) {
+        match store.insert_inbound_message(&auth.user, &body.text, client_msg_id, &attachments_json)
+        {
             Ok(result) => result,
             Err(err) => {
                 log_server_error(&err.context("webapp: inbound insert failed"), "messages");
@@ -485,11 +579,7 @@ async fn post_messages(
     state.notify.notify_waiters();
     if !created {
         // Idempotent replay: the row exists, and the agent must not see the
-        // message twice. A previous attempt may have committed the row and
-        // then failed to publish, so complete history here too.
-        if let Some(resp) = publish_history(&state, &auth.user, id).await {
-            return resp;
-        }
+        // message twice.
         note(
             ::zeroclaw_log::Action::Skip,
             serde_json::json!({"message_id": id, "user": auth.user}),
@@ -499,21 +589,33 @@ async fn post_messages(
     }
     let Some(tx) = state.tx.clone() else {
         // No orchestrator attached: the message is stored for history but
-        // cannot be delivered. Publish it so the history view still shows it.
-        if let Some(resp) = publish_history(&state, &auth.user, id).await {
-            return resp;
-        }
+        // cannot be delivered.
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    // The stored row keeps what the user typed; only the agent's copy
+    // carries the document lines.
+    let mut content = if document_lines.is_empty() {
+        body.text.clone()
+    } else if body.text.trim().is_empty() {
+        document_lines.join("\n")
+    } else {
+        format!("{}\n\n{}", body.text, document_lines.join("\n"))
+    };
+    // Drive-mode guidance rides only on the agent-side copy; the stored row
+    // keeps exactly what the user typed.
+    if body.drive_mode {
+        content = format!("{DRIVE_MODE_NOTE}\n\n{content}");
+    }
     let msg = ChannelMessage {
         id: id.to_string(),
         sender: auth.user.clone(),
         platform_sender_id: Some(auth.user.clone()),
         reply_target: auth.user.clone(),
-        content: body.text.clone(),
+        content,
         channel: "webapp".to_string(),
         channel_alias: Some(state.alias.clone()),
         timestamp: u64::try_from(store::now_millis() / 1000).unwrap_or(0),
+        attachments: medias,
         ..Default::default()
     };
     if tx.send(msg).await.is_err() {
@@ -524,25 +626,7 @@ async fn post_messages(
                 .with_attrs(serde_json::json!({"message_id": id, "user": auth.user})),
             "webapp: message stored but the agent is not accepting messages (shutting down?)"
         );
-        // The row is committed but the agent never saw it: drop it so a
-        // retry under the same client_msg_id re-sends instead of replaying
-        // a success that never happened. Nothing was published, so open
-        // clients never saw a message that no longer exists.
-        let mut store = state.store.lock().await;
-        if let Err(err) = store.delete_inbound_message(id) {
-            log_server_error(
-                &err.context("webapp: failed-send cleanup failed"),
-                "messages",
-            );
-        }
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    }
-    // Handoff succeeded: publish now, so live clients never see a message
-    // that cleanup could delete again. A publish failure surfaces as a 500:
-    // the row stays stored but unpublished, and a retry under the same
-    // client_msg_id completes it without sending to the agent twice.
-    if let Some(resp) = publish_history(&state, &auth.user, id).await {
-        return resp;
     }
     note(
         ::zeroclaw_log::Action::Inbound,
@@ -551,10 +635,153 @@ async fn post_messages(
             "user": auth.user,
             "device_id": auth.device_id,
             "chars": body.text.chars().count(),
+            "attachments": rows.len(),
         }),
         &format!("webapp: message {id} received from '{}'", auth.user),
     );
     Json(MessageIdResponse { id }).into_response()
+}
+
+// ── uploads and files ────────────────────────────────────────────
+
+async fn post_upload(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    // `to_bytes` caps the read at `max_upload_bytes` itself (the global
+    // 64 KiB `DefaultBodyLimit` does not apply to this route's extractor
+    // path), and its only realistic failure is the length limit — mapped
+    // to the API's JSON `too_large` so the contract holds at any size.
+    let limit = usize::try_from(state.max_upload_bytes).unwrap_or(usize::MAX);
+    let data = match axum::body::to_bytes(request.into_body(), limit).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => {
+            note(
+                ::zeroclaw_log::Action::Reject,
+                serde_json::json!({"user": auth.user, "limit_bytes": state.max_upload_bytes}),
+                "webapp: upload refused: larger than max_upload_bytes (or the client gave up mid-upload)",
+            );
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+        }
+    };
+    // `X-File-Name` arrives percent-encoded (what `encodeURIComponent`
+    // produces); fall back to a generic name when absent or malformed.
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .and_then(percent_decode);
+    let name = raw_name.as_deref().unwrap_or("file");
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    // Write first, lock second: the disk write must not hold the store.
+    let (path, safe, size) = match write_workspace_file(&state.workspace, name, &data) {
+        Ok(value) => value,
+        Err(err) => {
+            log_server_error(&err.context("webapp: upload write failed"), "uploads");
+            return internal();
+        }
+    };
+    let path_str = match path.to_str() {
+        Some(path_str) => path_str,
+        None => {
+            log_server_error(
+                &anyhow::Error::msg("webapp upload path is not UTF-8"),
+                "uploads",
+            );
+            return internal();
+        }
+    };
+    let store = state.store.lock().await;
+    match store.insert_file(&auth.user, path_str, &safe, &mime, size) {
+        Ok(file_id) => {
+            note(
+                ::zeroclaw_log::Action::Write,
+                serde_json::json!({"user": auth.user, "bytes": size, "mime": mime}),
+                "webapp: upload stored",
+            );
+            Json(serde_json::json!({ "file_id": file_id })).into_response()
+        }
+        Err(err) => {
+            log_server_error(&err.context("webapp: upload row failed"), "uploads");
+            internal()
+        }
+    }
+}
+
+async fn get_file(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Path(id): Path<String>,
+) -> Response {
+    let file = {
+        let store = state.store.lock().await;
+        match store.get_file(&id) {
+            Ok(Some(file)) if file.user == auth.user => file,
+            // Unknown id or someone else's file: identical answer.
+            Ok(_) => return api_error(StatusCode::NOT_FOUND, "not_found"),
+            Err(err) => {
+                log_server_error(&err.context("webapp: file lookup failed"), "files");
+                return internal();
+            }
+        }
+    };
+    let data = match std::fs::read(&file.path) {
+        Ok(data) => data,
+        Err(_) => {
+            // Retention may have deleted the bytes between row and read.
+            return api_error(StatusCode::NOT_FOUND, "not_found");
+        }
+    };
+    let disposition = format!("inline; filename*=UTF-8''{}", percent_encode(&file.name));
+    Response::builder()
+        .header(header::CONTENT_TYPE, &file.mime)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(axum::body::Body::from(data))
+        .unwrap_or_else(|_| internal())
+}
+
+/// RFC 3986 unreserved set plus nothing else; everything else becomes
+/// `%XX` (for `filename*=` values).
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode an RFC 3986 percent-encoded string (what `encodeURIComponent`
+/// produces). `None` on a malformed escape or invalid UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(u8::try_from(hi * 16 + lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // ── sync ─────────────────────────────────────────────────────────
@@ -604,6 +831,8 @@ async fn get_sync(
 
 /// One sync/SSE event object: the event envelope plus its message.
 fn sync_event_json(event: &store::SyncEvent) -> serde_json::Value {
+    let attachments: serde_json::Value =
+        serde_json::from_str(&event.attachments).unwrap_or_else(|_| serde_json::json!([]));
     serde_json::json!({
         "seq": event.seq,
         "kind": event.kind,
@@ -611,6 +840,7 @@ fn sync_event_json(event: &store::SyncEvent) -> serde_json::Value {
             "id": event.message_id,
             "direction": event.direction,
             "body": event.body,
+            "attachments": attachments,
             "reaction": event.reaction,
             "created_at": event.created_at,
         },
@@ -632,12 +862,11 @@ async fn get_stream(
     let after = q.after.unwrap_or(0);
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let driver_state = state.clone();
+    let driver_user = auth.user.clone();
     let driver_device = auth.device_id.clone();
-    // Logs the stream's lifetime; the guard fires however the driver ends.
-    let guard = StreamGuard {
-        device_id: auth.device_id.clone(),
-        opened: std::time::Instant::now(),
-    };
+    // Counted while the driver runs, so Web Push skips a device whose app is
+    // open; the guard uncounts it however the driver ends.
+    let open = OpenStream::register(&state.connected, &auth.device_id);
     note(
         ::zeroclaw_log::Action::Connect,
         serde_json::json!({"user": auth.user, "device_id": auth.device_id, "after": after}),
@@ -646,8 +875,8 @@ async fn get_stream(
     // The driver ends as soon as the response stream is dropped (client
     // gone), even while idle.
     zeroclaw_spawn::spawn!(async move {
-        let _guard = guard;
-        sse_driver(driver_state, driver_device, after, event_tx).await;
+        let _open = open;
+        sse_driver(driver_state, driver_user, driver_device, after, event_tx).await;
     });
     let mut response = Sse::new(EventStream { rx: event_rx })
         .keep_alive(
@@ -664,14 +893,32 @@ async fn get_stream(
     response
 }
 
-/// Logs one open stream's lifetime: opened when the driver starts, closed
-/// on drop however the driver ends.
-struct StreamGuard {
+/// Device id -> number of `/api/stream` connections open in this process.
+pub type ConnectedDevices = Arc<std::sync::Mutex<HashMap<String, usize>>>;
+
+/// One open stream's entry in [`ConnectedDevices`]; dropping it uncounts it.
+struct OpenStream {
+    connected: ConnectedDevices,
     device_id: String,
     opened: std::time::Instant,
 }
 
-impl Drop for StreamGuard {
+impl OpenStream {
+    fn register(connected: &ConnectedDevices, device_id: &str) -> Self {
+        *connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(device_id.to_string())
+            .or_insert(0) += 1;
+        Self {
+            connected: Arc::clone(connected),
+            device_id: device_id.to_string(),
+            opened: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for OpenStream {
     fn drop(&mut self) {
         note(
             ::zeroclaw_log::Action::Disconnect,
@@ -681,6 +928,13 @@ impl Drop for StreamGuard {
             }),
             "webapp: live-update stream closed",
         );
+        let mut connected = self.connected.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = connected.get_mut(&self.device_id) {
+            *count -= 1;
+            if *count == 0 {
+                connected.remove(&self.device_id);
+            }
+        }
     }
 }
 
@@ -732,6 +986,7 @@ async fn device_still_allowed(state: &AppState, device_id: &str) -> Option<Strin
 /// written by another process (`zeroclaw channel send` from a script).
 async fn sse_driver(
     state: AppState,
+    user: String,
     device_id: String,
     mut after: i64,
     event_tx: mpsc::Sender<Event>,
@@ -741,9 +996,9 @@ async fn sse_driver(
         // Streams authenticate once, so every iteration re-runs what the
         // request-time extractor checks: revocation or peer removal ends
         // the stream instead of leaving it feeding a lost device.
-        let Some(user) = device_still_allowed(&state, &device_id).await else {
+        if device_still_allowed(&state, &device_id).await.is_none() {
             return;
-        };
+        }
         let batch = {
             let store = state.store.lock().await;
             store.sync_events(&user, after, SYNC_MAX_LIMIT)
@@ -754,7 +1009,6 @@ async fn sse_driver(
                 tokio::select! {
                     _ = ticker.tick() => {}
                     _ = state.notify.notified() => {}
-                    () = state.cancel.cancelled() => return, // shutdown
                     () = event_tx.closed() => return, // client gone
                 }
             }
@@ -925,12 +1179,24 @@ async fn post_push_subscription(
     Json(body): Json<PushSubscriptionBody>,
 ) -> Response {
     if !body.endpoint.starts_with("https://") {
+        note(
+            ::zeroclaw_log::Action::Reject,
+            serde_json::json!({"device_id": auth.device_id}),
+            "webapp: push subscription refused: endpoint is not https",
+        );
         return api_error(StatusCode::BAD_REQUEST, "https_endpoint_required");
     }
     let (p256dh, auth_secret) =
         match push::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth) {
             Some(keys) => keys,
-            None => return api_error(StatusCode::BAD_REQUEST, "invalid_keys"),
+            None => {
+                note(
+                    ::zeroclaw_log::Action::Reject,
+                    serde_json::json!({"device_id": auth.device_id}),
+                    "webapp: push subscription refused: malformed keys",
+                );
+                return api_error(StatusCode::BAD_REQUEST, "invalid_keys");
+            }
         };
     let store = state.store.lock().await;
     if let Err(err) =
@@ -942,6 +1208,15 @@ async fn post_push_subscription(
         );
         return internal();
     }
+    note(
+        ::zeroclaw_log::Action::Register,
+        serde_json::json!({
+            "user": auth.user,
+            "device_id": auth.device_id,
+            "push_service": endpoint_host(&body.endpoint),
+        }),
+        "webapp: device subscribed to push notifications",
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -954,6 +1229,11 @@ async fn delete_push_subscription(State(state): State<AppState>, auth: AuthDevic
         );
         return internal();
     }
+    note(
+        ::zeroclaw_log::Action::Unregister,
+        serde_json::json!({"device_id": auth.device_id}),
+        "webapp: device unsubscribed from push notifications",
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -977,7 +1257,9 @@ mod tests {
     struct TestServer {
         base: String,
         db_path: std::path::PathBuf,
+        workspace: std::path::PathBuf,
         peers: Arc<std::sync::Mutex<Vec<String>>>,
+        connected: ConnectedDevices,
         rx: Option<mpsc::Receiver<ChannelMessage>>,
         _dir: TempDir,
         cancel: CancellationToken,
@@ -1011,11 +1293,16 @@ mod tests {
     }
 
     async fn spawn_server(peers: Vec<String>) -> TestServer {
+        spawn_server_with_app_dir(peers, None).await
+    }
+
+    async fn spawn_server_with_app_dir(peers: Vec<String>, app_dir: Option<PathBuf>) -> TestServer {
         let dir = TempDir::new().expect("tempdir");
         let db_path = store::Store::db_path(dir.path(), "test");
+        let workspace = dir.path().join("ws");
         let (tx, rx) = mpsc::channel(16);
         let peers = Arc::new(std::sync::Mutex::new(peers));
-        let cancel = CancellationToken::new();
+        let connected: ConnectedDevices = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let state = AppState {
             alias: "test".to_string(),
             title: TEST_TITLE.to_string(),
@@ -1027,16 +1314,22 @@ mod tests {
                 let peers = Arc::clone(&peers);
                 Arc::new(move || peers.lock().expect("peers lock").clone())
             },
+            public_url: "http://127.0.0.1".to_string(),
+            app_dir,
             notify: Arc::new(Notify::new()),
+            connected: Arc::clone(&connected),
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
-            cancel: cancel.clone(),
+            workspace: workspace.clone(),
+            // Small enough for the oversize test, big enough for the rest.
+            max_upload_bytes: 4096,
         };
         let router = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         zeroclaw_spawn::spawn!(async move {
-            crate::webapp::serve::serve(listener, router, task_cancel)
+            crate::webapp::serve::serve(listener, router, None, task_cancel)
                 .await
                 .ok();
         });
@@ -1044,7 +1337,9 @@ mod tests {
             base,
             db_path,
             peers,
+            connected,
             rx: Some(rx),
+            workspace,
             _dir: dir,
             cancel,
         }
@@ -1130,6 +1425,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_dir_manifest_cannot_shadow_the_generated_one() {
+        // .20 ships an app_dir whose on-disk manifest says "Chat"; the
+        // generated manifest must win regardless of the override.
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("manifest.webmanifest"),
+            br#"{"name": "Chat", "short_name": "Chat"}"#,
+        )
+        .expect("write override manifest");
+        let srv =
+            spawn_server_with_app_dir(vec!["alex".to_string()], Some(dir.path().to_path_buf()))
+                .await;
+        let res = reqwest::Client::new()
+            .get(srv.url("/manifest.webmanifest"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["name"], TEST_TITLE);
+    }
+
+    #[tokio::test]
     async fn retention_endpoint_round_trip_and_bounds() {
         let srv = spawn_server(vec!["alex".to_string()]).await;
         let token = srv.seed_device("alex");
@@ -1195,12 +1513,13 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&srv.db_path).expect("open db");
             conn.execute(
-                "INSERT INTO messages (user, direction, body, client_msg_id, created_at, first_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO messages (user, direction, body, attachments, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     "alex",
                     "in",
                     "old",
+                    "[]",
                     "c-old",
                     now - 2 * 3_600_000,
                     now - 2 * 3_600_000
@@ -1208,9 +1527,9 @@ mod tests {
             )
             .expect("insert expired");
             conn.execute(
-                "INSERT INTO messages (user, direction, body, client_msg_id, created_at, first_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params!["alex", "in", "fresh", "c-fresh", now, now],
+                "INSERT INTO messages (user, direction, body, attachments, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params!["alex", "in", "fresh", "[]", "c-fresh", now, now],
             )
             .expect("insert fresh");
         }
@@ -1409,30 +1728,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn users_only_see_their_own_history() {
-        let srv = spawn_server(vec!["alex".to_string(), "bob".to_string()]).await;
-        let alex_token = srv.seed_device("alex");
-        let bob_id = {
-            let mut s = srv.store();
-            let (id, _) = s
-                .insert_inbound_message("bob", "secret for bob", "bob-1")
-                .expect("bob message");
-            s.publish_inbound_message("bob", id).expect("publish");
-            id
-        };
-        // Bob reads his own message back before Alex proves he cannot.
-        let bob_token = srv.seed_device("bob");
-        let res = reqwest::Client::new()
-            .get(srv.url("/api/sync?after=0"))
-            .bearer_auth(&bob_token)
+    async fn drive_mode_note_steers_the_agent_copy_only() {
+        let mut srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "drive-1",
+                "text": "how far",
+                "drive_mode": true,
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert!(
+            msg.content.starts_with(DRIVE_MODE_NOTE),
+            "note must lead the agent copy"
+        );
+        assert!(
+            msg.content.ends_with("how far"),
+            "user text must follow the note"
+        );
+
+        // Without the flag the agent copy is untouched.
+        let plain = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "plain-1",
+                "text": "quiet turn",
+            }))
+            .send()
+            .await
+            .expect("post 2");
+        assert_eq!(plain.status(), StatusCode::OK);
+        let msg2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg2.content, "quiet turn");
+
+        // The stored row keeps the raw text either way.
+        let sync = client
+            .get(srv.url("/api/sync"))
+            .bearer_auth(&token)
             .send()
             .await
             .expect("sync");
-        assert_eq!(res.status(), StatusCode::OK);
-        let body: serde_json::Value = res.json().await.expect("json");
-        let events = body["events"].as_array().expect("array");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["message"]["id"], bob_id);
+        let body: serde_json::Value = sync.json().await.expect("json");
+        let stored: Vec<String> = body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["message"]["body"].as_str().expect("body").to_string())
+            .collect();
+        assert!(
+            stored.iter().any(|t| t == "how far"),
+            "stored copy stays raw"
+        );
+        assert!(stored.iter().all(|t| !t.contains("Drive mode")));
+    }
+
+    #[tokio::test]
+    async fn users_only_see_their_own_history() {
+        let srv = spawn_server(vec!["alex".to_string(), "bob".to_string()]).await;
+        let alex_token = srv.seed_device("alex");
+        {
+            let mut s = srv.store();
+            s.insert_inbound_message("bob", "secret for bob", "bob-1", "[]")
+                .expect("bob message");
+        }
         let res = reqwest::Client::new()
             .get(srv.url("/api/sync?after=0"))
             .bearer_auth(&alex_token)
@@ -1515,10 +1889,9 @@ mod tests {
         // A separate connection writes the row, like another process would.
         {
             let mut other = srv.store();
-            let (id, _) = other
-                .insert_inbound_message("alex", "cross-process", "xp-1")
+            other
+                .insert_inbound_message("alex", "cross-process", "xp-1", "[]")
                 .expect("insert");
-            other.publish_inbound_message("alex", id).expect("publish");
         }
 
         let mut received = String::new();
@@ -1534,12 +1907,21 @@ mod tests {
         assert!(delivered.is_ok(), "event not delivered within 2 s");
     }
 
-    /// Proxies must not buffer the stream: nginx holds proxied responses by
-    /// default, which would delay events until the buffer fills.
+    /// Web Push skips a device only while its stream is open: the device is
+    /// counted when the stream opens and uncounted once the client leaves,
+    /// even if nothing was ever sent on the stream.
     #[tokio::test]
-    async fn stream_marks_itself_unbuffered_for_proxies() {
+    async fn open_stream_counts_its_device_until_the_client_leaves() {
         let srv = spawn_server(vec!["alex".to_string()]).await;
         let token = srv.seed_device("alex");
+        let device_id = srv.store().list_devices().expect("devices")[0].id.clone();
+        let connected = |srv: &TestServer| {
+            srv.connected
+                .lock()
+                .expect("connected lock")
+                .contains_key(&device_id)
+        };
+
         let res = reqwest::Client::new()
             .get(srv.url("/api/stream?after=0"))
             .bearer_auth(&token)
@@ -1554,6 +1936,16 @@ mod tests {
             Some("no"),
             "nginx must not buffer the stream"
         );
+        assert!(connected(&srv), "open stream counts its device");
+
+        drop(res);
+        let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+            while connected(&srv) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(cleared.is_ok(), "idle stream ended after the client left");
     }
 
     #[tokio::test]
@@ -1574,6 +1966,70 @@ mod tests {
             .await
             .expect("pair");
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Upload a file, read it back, and verify the on-disk copy is private.
+    #[tokio::test]
+    async fn upload_roundtrip_serves_the_file_back() {
+        let srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .header("X-File-Name", "photo%20vacation.jpg")
+            .header("Content-Type", "image/jpeg")
+            .body(vec![7u8; 512])
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        let res = client
+            .get(srv.url(&format!("/api/files/{file_id}")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("fetch");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg"),
+            "stored MIME type is served"
+        );
+        assert!(
+            res.headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|d| d.contains("photo_vacation.jpg")),
+            "sanitized name in disposition"
+        );
+        assert_eq!(res.bytes().await.expect("bytes").to_vec(), vec![7u8; 512]);
+
+        // The disk copy is owner-private (design §6.4: mode 0600).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entries: Vec<_> = std::fs::read_dir(srv.workspace.join("webapp_files"))
+                .expect("webapp_files dir")
+                .map(|entry| entry.expect("directory entry"))
+                .collect();
+            assert_eq!(entries.len(), 1);
+            let meta = entries[0].metadata().expect("file metadata");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn sanitize_device_name_strips_control_characters() {
+        assert_eq!(sanitize_device_name("ok\u{1b}[31m"), "ok[31m");
+        assert_eq!(sanitize_device_name("a\nb"), "ab");
+        assert_eq!(sanitize_device_name("\u{1b}"), DEFAULT_DEVICE_NAME);
     }
 
     /// Open a stream, cut the device off with `cutoff`, then write an
@@ -1598,11 +2054,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1_300)).await;
         {
             let mut other = srv.store();
-            let (id, _) = other
-                .insert_inbound_message("alex", "must-not-arrive", "cut-1")
+            // The 1 s poll tick is what notices rows written by another
+            // handle; there is no in-process wake to issue here.
+            let _ = other
+                .insert_inbound_message("alex", "must-not-arrive", "cut-1", "[]")
                 .expect("insert");
-            // Publish so the stream had something deliverable to cut off.
-            other.publish_inbound_message("alex", id).expect("publish");
         }
         let mut received = String::new();
         let closed = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1616,13 +2072,6 @@ mod tests {
             !received.contains("must-not-arrive"),
             "a cut-off stream must not deliver: {received}"
         );
-    }
-
-    #[test]
-    fn sanitize_device_name_strips_control_characters() {
-        assert_eq!(sanitize_device_name("ok\u{1b}[31m"), "ok[31m");
-        assert_eq!(sanitize_device_name("a\nb"), "ab");
-        assert_eq!(sanitize_device_name("\u{1b}"), DEFAULT_DEVICE_NAME);
     }
 
     #[tokio::test]
@@ -1645,5 +2094,179 @@ mod tests {
             srv.peers.lock().expect("peers").clear();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn oversize_upload_is_rejected_with_too_large() {
+        let srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let res = reqwest::Client::new()
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .body(vec![0u8; 5000]) // over the harness's 4096-byte cap
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "too_large");
+    }
+
+    #[tokio::test]
+    async fn other_users_files_are_not_visible() {
+        let srv = spawn_server(vec!["nick".to_string(), "alex".to_string()]).await;
+        let nick = srv.seed_device("nick");
+        let alex = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&nick)
+            .header("Content-Type", "text/plain")
+            .body(b"secret".to_vec())
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        // Another user's GET is a plain 404: existence stays hidden.
+        let res = client
+            .get(srv.url(&format!("/api/files/{file_id}")))
+            .bearer_auth(&alex)
+            .send()
+            .await
+            .expect("fetch");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // And their message cannot reference it either.
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&alex)
+            .json(&serde_json::json!({
+                "client_msg_id": "steal-1",
+                "text": "mine now",
+                "file_ids": [file_id],
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["error"], "bad_file_id");
+    }
+
+    #[tokio::test]
+    async fn documents_reach_the_agent_as_a_path_and_photos_do_not() {
+        // Smallest valid PNG: a 1x1 transparent pixel.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+        let mut ids = Vec::new();
+        for (name, mime, bytes) in [
+            ("report.pdf", "application/pdf", b"%PDF-1.4 test".to_vec()),
+            ("photo.png", "image/png", PNG_1X1.to_vec()),
+        ] {
+            let res = client
+                .post(srv.url("/api/uploads"))
+                .bearer_auth(&token)
+                .header("X-File-Name", name)
+                .header("Content-Type", mime)
+                .body(bytes)
+                .send()
+                .await
+                .expect("upload");
+            assert_eq!(res.status(), StatusCode::OK, "{name}");
+            let v: serde_json::Value = res.json().await.expect("json");
+            ids.push(v["file_id"].as_str().expect("file_id").to_string());
+        }
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "with-doc",
+                "text": "have a look",
+                "file_ids": ids,
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        let lines: Vec<&str> = msg.content.lines().collect();
+        assert_eq!(lines[0], "have a look");
+        let doc = lines.last().expect("a document line");
+        let path = doc
+            .strip_prefix("[Document: report.pdf] ")
+            .unwrap_or_else(|| panic!("no document line in {:?}", msg.content));
+        assert_eq!(std::fs::read(path).expect("saved copy"), b"%PDF-1.4 test");
+        assert!(
+            !msg.content.contains("photo.png"),
+            "photos go to the media pipeline"
+        );
+        assert_eq!(
+            msg.attachments[0].marker.as_ref().map(|m| m.kind),
+            Some(zeroclaw_api::media::MarkerKind::Document)
+        );
+        assert!(msg.attachments[1].marker.is_none());
+    }
+
+    #[tokio::test]
+    async fn messages_with_file_ids_forward_attachments() {
+        let mut srv = spawn_server(vec!["nick".to_string()]).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .header("X-File-Name", "note.txt")
+            .header("Content-Type", "text/plain")
+            .body(b"hello file".to_vec())
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "with-file",
+                "text": "look",
+                "file_ids": [file_id],
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg.attachments.len(), 1);
+        let att = &msg.attachments[0];
+        assert_eq!(att.file_name, "note.txt");
+        assert_eq!(att.data, b"hello file".to_vec());
+        assert_eq!(att.mime_type.as_deref(), Some("text/plain"));
+        // A text file has no media-pipeline handler, so the agent gets its path.
+        assert!(msg.content.starts_with("look\n\n[Document: note.txt] "));
     }
 }
