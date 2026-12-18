@@ -116,7 +116,7 @@ function loadApp(fetchStub) {
   const source = readFileSync(SRC, "utf8");
   const closer = source.lastIndexOf("})();");
   assert.ok(closer > 0, "app.js must end with its IIFE wrapper");
-  const hook = `globalThis.__t = { syncAll, messages, getSeq: () => latestSeq, getGen: () => sessionGeneration, bumpSession: () => { sessionGeneration++; }, setSession: (t, u, d) => { token = t; user = u; deviceId = d; }, getToken: () => token, clearSession };`;
+  const hook = `globalThis.__t = { syncAll, sendChatMessage, messages, getSeq: () => latestSeq, getGen: () => sessionGeneration, bumpSession: () => { sessionGeneration++; }, setSession: (t, u, d) => { token = t; user = u; deviceId = d; }, getToken: () => token, clearSession };`;
   vm.runInContext(source.slice(0, closer) + hook + source.slice(closer), ctx);
   return sandbox.__t;
 }
@@ -188,6 +188,23 @@ test("a stale history page cannot write into the next peer's chat (delayed fetch
 
 test("a stale history page cannot write into the next peer's chat (delayed body read)", async () => {
   await stalePageScenario("body");
+});
+
+test("a successful send clears its pending row instead of marking it failed", async () => {
+  const t = loadApp(() =>
+    Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 7 }) }),
+  );
+  t.setSession("tokS", "alice", "devS");
+  await t.sendChatMessage("hello", [], "cm-ok", stubEl());
+  await tick();
+  assert.equal(
+    t.messages.get("pending-cm-ok"),
+    undefined,
+    "a 200 send must not leave a pending row behind",
+  );
+  const row = t.messages.get(7);
+  assert.ok(row, "the server row takes over the optimistic one");
+  assert.ok(!row.failed, "and never marks it failed");
 });
 
 test("a late 401 from an old session does not tear down a new one", async () => {

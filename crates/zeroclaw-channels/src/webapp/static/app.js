@@ -1338,6 +1338,8 @@ function startStream(list) {
  */
 async function sendChatMessage(text, fileIds, clientMsgId, list, createdAt) {
   const pendingId = "pending-" + clientMsgId;
+  // A late reply or error from an old session must not touch this chat.
+  const gen = sessionGeneration;
   messages.set(pendingId, {
     id: pendingId,
     direction: "in",

@@ -1297,6 +1297,16 @@ mod tests {
     }
 
     async fn spawn_server_with_app_dir(peers: Vec<String>, app_dir: Option<PathBuf>) -> TestServer {
+        spawn_server_inner(peers, app_dir, 4096).await
+    }
+
+    /// Same fixture with a caller-chosen upload ceiling: the 4 KiB fixture
+    /// ceiling cannot express photo-sized uploads.
+    async fn spawn_server_inner(
+        peers: Vec<String>,
+        app_dir: Option<PathBuf>,
+        max_upload_bytes: u64,
+    ) -> TestServer {
         let dir = TempDir::new().expect("tempdir");
         let db_path = store::Store::db_path(dir.path(), "test");
         let workspace = dir.path().join("ws");
@@ -1321,7 +1331,7 @@ mod tests {
             pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
             workspace: workspace.clone(),
             // Small enough for the oversize test, big enough for the rest.
-            max_upload_bytes: 4096,
+            max_upload_bytes,
         };
         let router = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2094,6 +2104,74 @@ mod tests {
             srv.peers.lock().expect("peers").clear();
         })
         .await;
+    }
+
+    /// The user-reported failure: uploading an image and sending it must
+    /// complete without the client landing on a retry path. Pins the
+    /// attachment half of the send flow the roundtrip test skips.
+    #[tokio::test]
+    async fn image_upload_send_completes_without_retry() {
+        // A realistic photo size: the 4 KiB fixture ceiling would reject it
+        // before any of the send path runs.
+        let mut srv = spawn_server_inner(vec!["nick".to_string()], None, 25 * 1024 * 1024).await;
+        let token = srv.seed_device("nick");
+        let client = reqwest::Client::new();
+
+        let res = client
+            .post(srv.url("/api/uploads"))
+            .bearer_auth(&token)
+            .header("X-File-Name", "photo.png")
+            .header("Content-Type", "image/png")
+            .body(vec![0u8; 1_572_864])
+            .send()
+            .await
+            .expect("upload");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let file_id = body["file_id"].as_str().expect("file_id").to_string();
+
+        let res = client
+            .post(srv.url("/api/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "client_msg_id": "img-1",
+                "text": "",
+                "file_ids": [file_id],
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "an image send must not push the client onto its retry path"
+        );
+
+        let mut rx = srv.rx.take().expect("rx taken");
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarded in time")
+            .expect("channel still open");
+        assert_eq!(msg.attachments.len(), 1, "the agent sees the image");
+        assert_eq!(
+            msg.attachments[0].mime_type.as_deref(),
+            Some("image/png"),
+            "stored MIME type reaches the media pipeline"
+        );
+
+        let sync = client
+            .get(srv.url("/api/sync"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("sync");
+        let body: serde_json::Value = sync.json().await.expect("json");
+        let atts = body["events"][0]["message"]["attachments"]
+            .as_array()
+            .expect("attachment list");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0]["mime"], "image/png");
+        assert_eq!(atts[0]["name"], "photo.png");
     }
 
     #[tokio::test]
