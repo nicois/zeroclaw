@@ -690,7 +690,7 @@ impl Store {
             params![cutoff],
         )
         .context("failed to purge expired webapp messages")?;
-        let referenced = "SELECT json_extract(je.value, '$.id') \
+        let referenced = "SELECT json_extract(je.value, '$.file_id') \
                           FROM messages m, json_each(m.attachments) je";
         let orphan_paths: Vec<String> = {
             let mut stmt = tx
@@ -910,8 +910,19 @@ mod tests {
                 1,
             )
             .expect("keep row");
+        // Mirror the writers' JSON shape: http.rs post_messages and the
+        // outbound-marker path in webapp/mod.rs both emit
+        // {"file_id", "name", "mime"}, and retention must read those keys.
         store
-            .insert_inbound_message("alex", "look", "c2", &format!(r#"[{{"id":"{keep_id}"}}]"#))
+            .insert_inbound_message(
+                "alex",
+                "look",
+                "c2",
+                &::serde_json::json!([
+                    {"file_id": keep_id, "name": "keep.bin", "mime": "image/png"}
+                ])
+                .to_string(),
+            )
             .expect("message referencing file");
         // The reference message is recent and never delivered, so it and
         // its file survive regardless; the ancient one is gone.
